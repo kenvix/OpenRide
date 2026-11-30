@@ -12,6 +12,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.openride.core.VehicleBrand
+import org.openride.core.VehicleProtocol
 
 @RunWith(AndroidJUnit4::class)
 class CloudAccountPanelTest {
@@ -146,7 +147,7 @@ class CloudAccountPanelTest {
         compose.onNodeWithText("测试同步错误").assertExists()
         compose.onNodeWithText("该车型暂不支持云端钥匙").assertExists()
         compose.onAllNodesWithText("钥匙已加密保存在本机").assertCountEquals(2)
-        compose.onNodeWithTag("cloudVehicle_$firstAddress").assertTextContains("选择车辆").performClick()
+        compose.onNodeWithTag("cloudVehicle_$firstAddress").assertTextContains("切换到此车辆").performClick()
         compose.onNodeWithTag("cloudVehicle_$secondAddress").assertTextContains("关联蓝牙车辆").performClick()
         compose.onNodeWithTag("cloudVehicle_$unsupportedAddress").assertDoesNotExist()
         compose.onNodeWithTag("cloudRefresh").performClick()
@@ -156,6 +157,52 @@ class CloudAccountPanelTest {
             assertEquals(listOf(firstAddress, secondAddress), associations)
             assertEquals(listOf(VehicleBrand.AIMA), refreshes)
             assertEquals(listOf(VehicleBrand.AIMA), logouts)
+        }
+    }
+
+    @Test
+    fun currentVehicleHasNoSelectionButtonAndProtocolChangesDispatch() {
+        val currentAddress = "02:11:22:33:44:71"
+        val otherAddress = "02:11:22:33:44:72"
+        val unassociatedAddress = "02:11:22:33:44:73"
+        val choices = mutableListOf<Triple<VehicleBrand, String, VehicleProtocol>>()
+        val account = CloudAccountView(
+            loggedIn = true,
+            account = "138****8000",
+            vehicles = listOf(
+                CloudVehicleView(
+                    "vehicle-current",
+                    currentAddress,
+                    "当前合成车辆",
+                    saved = true,
+                    protocols = listOf(VehicleProtocol.STANDARD, VehicleProtocol.STANDARD_2_1),
+                    selectedProtocol = VehicleProtocol.STANDARD,
+                ),
+                CloudVehicleView("vehicle-other", otherAddress, "其他已关联车辆", saved = true),
+                CloudVehicleView("vehicle-new", unassociatedAddress, "待关联车辆", saved = true),
+            ),
+        )
+        setPanel(
+            accounts = mapOf(VehicleBrand.AIMA to account),
+            associated = setOf(currentAddress, otherAddress),
+            selectedAddress = currentAddress,
+            onChooseProtocol = { brand, id, protocol -> choices += Triple(brand, id, protocol) },
+        )
+
+        compose.onNodeWithTag("cloudAccounts").performClick()
+        compose.onNodeWithTag("cloudCurrentVehicle_$currentAddress").assertTextEquals("当前车辆")
+        compose.onNodeWithTag("cloudVehicle_$currentAddress").assertDoesNotExist()
+        compose.onNodeWithTag("cloudVehicle_$otherAddress").assertTextContains("切换到此车辆")
+        compose.onNodeWithTag("cloudVehicle_$unassociatedAddress").assertTextContains("关联蓝牙车辆")
+        compose.onNodeWithText("蓝牙协议：爱玛标准协议").assertExists()
+        compose.onNodeWithText("更改协议").performClick()
+        compose.onNodeWithText("爱玛标准协议 2.1").performClick()
+
+        compose.runOnIdle {
+            assertEquals(
+                listOf(Triple(VehicleBrand.AIMA, "vehicle-current", VehicleProtocol.STANDARD_2_1)),
+                choices,
+            )
         }
     }
 
@@ -205,6 +252,8 @@ class CloudAccountPanelTest {
         onRefresh: (VehicleBrand) -> Unit = {},
         onLogout: (VehicleBrand) -> Unit = {},
         onAssociate: (String) -> Unit = {},
+        onChooseProtocol: (VehicleBrand, String, VehicleProtocol) -> Unit = { _, _, _ -> },
+        selectedAddress: String = "",
     ) {
         compose.setContent {
             MaterialTheme {
@@ -219,6 +268,8 @@ class CloudAccountPanelTest {
                             onRefresh = onRefresh,
                             onLogout = onLogout,
                             onAssociate = onAssociate,
+                            onChooseProtocol = onChooseProtocol,
+                            selectedAddress = selectedAddress,
                         )
                     }
                 }

@@ -161,7 +161,7 @@ class MainActivity : ComponentActivity() {
                     cloudContent = {
                         CloudAccountPanel(accounts,vehicles.map { it.address }.toSet(),!busy && !pairing && !control.busy,
                             cloudAccounts::sendCode,cloudAccounts::login,cloudAccounts::refresh,cloudAccounts::logout,::associateCloudVehicle,
-                            cloudAccounts::chooseProtocol,cloudAccounts::submitCaptcha,cloudAccounts::cancelCaptcha)
+                            cloudAccounts::chooseProtocol,cloudAccounts::submitCaptcha,cloudAccounts::cancelCaptcha,selectedAddress=settings.selected)
                     },
                 )
             }

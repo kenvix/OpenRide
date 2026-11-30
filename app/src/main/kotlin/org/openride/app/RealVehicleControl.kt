@@ -1,6 +1,7 @@
 package org.openride.app
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -17,14 +18,17 @@ data class ControlSnapshot(val address: String = "", val hasKey: Boolean = false
     val uploadingAudio: Boolean = false, val audioProgress: Int = 0,
     val playerModes: Map<Int,AimaPeripheralSetting.Player> = emptyMap(),
     val uploadingPattern: Boolean = false, val patternProgress: Int = 0,
-    val peripherals: Map<AimaPeripheralRead,AimaPeripheralStatus> = emptyMap())
+    val peripherals: Map<AimaPeripheralRead,AimaPeripheralStatus> = emptyMap(), val message: String? = null)
 enum class VehicleAction { REFRESH, UNLOCK, LOCK, FIND, POWER_ON, POWER_OFF }
 data class FeatureRequest(val feature: VehicleFeature? = null, val value: Int? = null, val advanced: AimaSettingAction? = null,
     val yadea: YadeaSettingAction? = null) {
     init { require(listOf(feature,advanced,yadea).count { it != null } == 1 && (feature != null || value == null)) }
 }
 
-internal class RealVehicleControl(private val context: Context) {
+internal class RealVehicleControl(private val context: Context,
+    private val driverFactory: (VehicleCredentials,String,Boolean,(VehicleCredentials) -> Unit) -> AuthenticatedVehicleDriver =
+        { credentials,address,enroll,onEstablished -> vehicleDriver(credentials,GattVehicleTransport(context,address,credentials.protocol),
+            allowEnrollment=enroll,onKeyEstablished=onEstablished,vehicleAddress=address) }) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ ->
         repo.notify("无法读取或保存车辆设置")
     })
@@ -102,13 +106,14 @@ internal class RealVehicleControl(private val context: Context) {
     private suspend fun execute(address: String, action: VehicleAction, automatic: Boolean, featureRequest: FeatureRequest? = null) {
         if(address.isEmpty() || repo.settings.value.selected != address) return
         if(state.value.busy) return
-        state.value = state.value.copy(address=address,hasKey=keys.has(address),busy=true,error=null)
+        state.value = state.value.copy(address=address,hasKey=keys.has(address),busy=true,error=null,message=null)
         var driver: AuthenticatedVehicleDriver? = null
+        var authenticated=false
         try {
             val credentials = keys.read(address) ?: error("请先导入当前车辆的钥匙")
-            driver = vehicleDriver(credentials,GattVehicleTransport(context,address,credentials.protocol),allowEnrollment=!automatic,
-                onKeyEstablished={ established -> keys.save(address,established) },vehicleAddress=address)
+            driver = driverFactory(credentials,address,!automatic) { established -> keys.save(address,established) }
             driver.authenticate()
+            authenticated=true
             val current = repo.freshSettings()
             check(current.selected == address) { "当前车辆已切换" }
             if(automatic) check(current.monitoring && current.automaticUnlock && repo.monitor.value.proximity == ProximityState.NEAR) { "已取消自动解锁" }
@@ -151,15 +156,21 @@ internal class RealVehicleControl(private val context: Context) {
             }
             if(action == VehicleAction.LOCK) keys.setAttempted(address,repo.monitor.value.let { it.signal == null || it.proximity != ProximityState.WAITING })
             val result = when(action) {
-                VehicleAction.REFRESH -> VehicleDriver.Result.CONFIRMED
+                VehicleAction.REFRESH -> {
+                    if(featureRequest == null && (driver.isLocked == null || driver.isPowered == null)) driver.queryState()
+                    VehicleDriver.Result.CONFIRMED
+                }
                 VehicleAction.UNLOCK -> if(driver.isLocked == false) VehicleDriver.Result.CONFIRMED else driver.unlock()
                 VehicleAction.LOCK -> driver.lock()
                 VehicleAction.FIND -> driver.find()
                 VehicleAction.POWER_ON -> driver.power(true)
                 VehicleAction.POWER_OFF -> driver.power(false)
             }
-            check(result == VehicleDriver.Result.CONFIRMED) { "车辆未确认操作结果" }
+            check(result == VehicleDriver.Result.CONFIRMED || result == VehicleDriver.Result.SENT) { "车辆未确认操作结果" }
+            val pending=if(result == VehicleDriver.Result.SENT) "指令已发送，暂未确认车辆状态，可点击“读取状态”更新。" else null
+            if(pending != null) Log.i("OpenRideControl","action=${action.name} result=SENT")
             if(repo.settings.value.selected == address) state.value = state.value.copy(address=address,hasKey=true,error=null,
+                message=pending,
                 locked=driver.isLocked,powered=driver.isPowered,protocol=credentials.protocol,
                 features=if(featureRequest?.feature != null && featureValue != null) state.value.features + (featureRequest.feature to featureValue) else state.value.features,
                 nfc=advancedValue?.nfc ?: state.value.nfc,sound=advancedValue?.sound ?: state.value.sound,
@@ -167,7 +178,13 @@ internal class RealVehicleControl(private val context: Context) {
                 playerModes=advancedValue?.player?.let { state.value.playerModes+(it.mode to it) } ?: state.value.playerModes,
                 peripherals=advancedValue?.peripheral?.let { state.value.peripherals+it } ?: state.value.peripherals,
                 nfcResult=advancedValue?.learning ?: state.value.nfcResult)
-            val title = if(featureRequest?.yadea != null) "已发送车辆设置指令"
+            val title = if(pending != null) when(action) {
+                VehicleAction.UNLOCK -> "解锁指令已发送，暂未确认车辆状态"
+                VehicleAction.LOCK -> "锁车指令已发送，暂未确认车辆状态"
+                VehicleAction.POWER_ON -> "上电指令已发送，暂未确认车辆状态"
+                VehicleAction.POWER_OFF -> "下电指令已发送，暂未确认车辆状态"
+                else -> "指令已发送，暂未确认车辆状态"
+            } else if(featureRequest?.yadea != null) "已发送车辆设置指令"
                 else if(featureRequest?.advanced != null) advancedSettingTitle(featureRequest.advanced,advancedValue)
                 else if(featureRequest != null) "${requireNotNull(featureRequest.feature).title}：${if(featureRequest.value == null) "已读取" else if(credentials.protocol.brand == VehicleBrand.YADEA) "已发送指令" else "车辆已确认"}" else when(action) {
                 VehicleAction.REFRESH -> "车辆状态已更新"
@@ -180,14 +197,20 @@ internal class RealVehicleControl(private val context: Context) {
             repo.record(title,repo.vehicles.value.firstOrNull { it.address == address }?.name ?: "当前车辆")
             if(!automatic) repo.notify(title)
         } catch(error: Exception) {
+            Log.w("OpenRideControl","action=${action.name} phase=${if(authenticated) "command-or-state" else "authentication"} error=${error.javaClass.simpleName}")
             if(repo.settings.value.selected == address) state.value = state.value.copy(hasKey=keys.has(address),error=
                 if(error is AimaAudioCancelled || error is AimaPatternCancelled) null
                 else if(error is VehicleCommandRejected && error.status == 2 && (featureRequest?.feature?.requiresPower == true ||
                     (featureRequest?.advanced as? AimaSettingAction.WritePeripheral)?.setting is AimaPeripheralSetting.Player ||
                     (featureRequest?.advanced as? AimaSettingAction.WritePeripheral)?.setting is AimaPeripheralSetting.Controller)) "车辆尚未上电，请先上电再修改此设置"
-                else if(error is VehicleCommandRejected) "车辆拒绝此设置（状态码 ${error.status}），请检查车辆配置和当前电源状态"
-                else if(!keys.has(address)) "请先导入当前车辆的钥匙" else "无法完成车辆认证或确认操作结果，请检查蓝牙连接、车辆钥匙和协议类型")
-            if(!automatic) repo.notify(when(error) { is AimaAudioCancelled -> "已停止发送音效"; is AimaPatternCancelled -> "已停止发送图案"; else -> "车辆操作失败，请查看车辆状态" })
+                else if(error is VehicleCommandRejected) "车辆拒绝此操作（状态码 ${error.status}），请检查车辆配置和当前电源状态"
+                else if(!keys.has(address)) "请先导入当前车辆的钥匙"
+                else if(authenticated && action == VehicleAction.REFRESH && featureRequest == null) "未能完整读取车辆状态，请检查蓝牙连接后重试"
+                else if(authenticated) "暂未确认车辆操作结果，请读取状态或检查蓝牙连接"
+                else "无法完成车辆认证，请检查蓝牙连接、车辆钥匙和协议类型",
+                locked=if(authenticated) driver?.isLocked else state.value.locked,
+                powered=if(authenticated) driver?.isPowered else state.value.powered)
+            if(!automatic) repo.notify(when(error) { is AimaAudioCancelled -> "已停止发送音效"; is AimaPatternCancelled -> "已停止发送图案"; is VehicleCommandRejected -> "车辆拒绝此操作"; else -> if(authenticated) "暂未确认车辆操作结果" else "无法完成车辆认证" })
         } finally {
             if(learningAddress == address) learningAddress = null
             if(audioAddress == address) audioAddress = null

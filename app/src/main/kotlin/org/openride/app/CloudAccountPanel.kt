@@ -23,7 +23,7 @@ internal fun CloudAccountPanel(accounts: Map<VehicleBrand,CloudAccountView>, ass
     onRefresh: (VehicleBrand) -> Unit, onLogout: (VehicleBrand) -> Unit, onAssociate: (String) -> Unit,
     onChooseProtocol: (VehicleBrand,String,VehicleProtocol) -> Unit = { _,_,_ -> },
     onCaptchaReply: (VehicleBrand,CloudCaptchaReply,(Boolean) -> Unit) -> Unit = { _,_,done -> done(false) },
-    onCancelCaptcha: (VehicleBrand) -> Unit = {}) {
+    onCancelCaptcha: (VehicleBrand) -> Unit = {}, selectedAddress: String = "") {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var brandName by rememberSaveable { mutableStateOf(VehicleBrand.AIMA.name) }
     var loginDialog by remember { mutableStateOf(false) }
@@ -54,12 +54,30 @@ internal fun CloudAccountPanel(accounts: Map<VehicleBrand,CloudAccountView>, ass
                     Text(vehicle.name,style=MaterialTheme.typography.titleSmall)
                     if(vehicle.address.isNotEmpty()) Text(vehicle.address,style=MaterialTheme.typography.bodySmall)
                     Text(if(vehicle.saved) "钥匙已加密保存在本机" else vehicle.error ?: "尚未取得钥匙",style=MaterialTheme.typography.bodySmall)
-                    if(vehicle.protocols.isNotEmpty()) ChoiceMenu("蓝牙协议",vehicle.selectedProtocol?.name ?: "请选择车辆使用的协议",
-                        vehicle.protocols.map { it.name },enabled && !account.busy) { name ->
-                        onChooseProtocol(brand,vehicle.id,vehicle.protocols.first { it.name == name })
+                    if(vehicle.protocols.isNotEmpty()) {
+                        var choosing by remember(brand,vehicle.id) { mutableStateOf(false) }
+                        Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                            Text("蓝牙协议：${vehicle.selectedProtocol?.cloudProtocolTitle ?: "未选择"}",modifier=Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium)
+                            if(vehicle.protocols.size > 1 || vehicle.selectedProtocol == null) Box {
+                                TextButton(onClick={choosing=true},enabled=enabled && !account.busy) { Text(if(vehicle.selectedProtocol == null) "选择协议" else "更改协议") }
+                                DropdownMenu(expanded=choosing,onDismissRequest={choosing=false}) {
+                                    vehicle.protocols.forEach { protocol ->
+                                        DropdownMenuItem(text={Text(protocol.cloudProtocolTitle)},enabled=enabled && !account.busy && protocol != vehicle.selectedProtocol,
+                                            onClick={choosing=false;onChooseProtocol(brand,vehicle.id,protocol)})
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if(vehicle.saved) OutlinedButton(onClick={onAssociate(vehicle.address)},enabled=enabled && !account.busy,
-                        modifier=Modifier.testTag("cloudVehicle_${vehicle.address}")) { Text(if(vehicle.address in associated) "选择车辆" else "关联蓝牙车辆") }
+                    if(vehicle.saved) {
+                        if(vehicle.address.equals(selectedAddress,true) && associated.any { it.equals(vehicle.address,true) }) {
+                            Text("当前车辆",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary,
+                                modifier=Modifier.testTag("cloudCurrentVehicle_${vehicle.address}"))
+                        } else OutlinedButton(onClick={onAssociate(vehicle.address)},enabled=enabled && !account.busy,
+                            modifier=Modifier.testTag("cloudVehicle_${vehicle.address}")) {
+                            Text(if(associated.any { it.equals(vehicle.address,true) }) "切换到此车辆" else "关联蓝牙车辆")
+                        }
+                    }
                 }
             }
         }
@@ -72,6 +90,18 @@ internal fun CloudAccountPanel(accounts: Map<VehicleBrand,CloudAccountView>, ass
         key(challenge.id) { CloudCaptchaDialog(challenge,account.busy,account.error,
             onReply={ reply,done -> onCaptchaReply(brand,reply,done) },onDismiss={onCancelCaptcha(brand)}) }
     }
+}
+
+private val VehicleProtocol.cloudProtocolTitle: String get()=when(this) {
+    VehicleProtocol.STANDARD -> "爱玛标准协议"
+    VehicleProtocol.STANDARD_2_1 -> "爱玛标准协议 2.1"
+    VehicleProtocol.V1 -> "爱玛 V1"
+    VehicleProtocol.V2 -> "爱玛 V2"
+    VehicleProtocol.V3_BIND -> "爱玛 V3Bind"
+    VehicleProtocol.YADEA_TTP -> "雅迪 TTP"
+    VehicleProtocol.YADEA_CLASSIC -> "雅迪 Classic"
+    VehicleProtocol.YADEA_SCOOTER -> "雅迪踏板车 UART"
+    VehicleProtocol.YADEA_SCOOTER_TTP -> "雅迪踏板车 TTP"
 }
 
 @Composable

@@ -151,8 +151,8 @@ private fun VehiclePage(modifier: Modifier, settings: RideSettings, vehicles: Li
             val currentControl = if(control.address == selected.address) control else ControlSnapshot(address=selected.address)
             ResponsivePair(first={RealVehicleHero(selected,settings,monitor,currentControl)},second={RealVehicleControls(settings,monitor,busy,onMonitor,onOpenOfficial,onRecoverMonitor,currentControl,onVehicleAction,onImportKey,onAutomatic)})
             AssociatedVehicleList(vehicles,selected.address,busy,onSelect,onRemove)
-            InfoPanel(Icons.Outlined.VerifiedUser,"车辆钥匙","车辆钥匙和连接配置经加密后保存在此手机中。每次控车均重新连接车辆，按对应协议完成认证或连接确认，完成后断开连接。")
             cloudContent()
+            InfoPanel(Icons.Outlined.VerifiedUser,"车辆钥匙","车辆钥匙和连接配置经加密后保存在此手机中。每次控车均重新连接车辆，按对应协议完成认证或连接确认，完成后断开连接。")
             VehicleFeaturePanel(currentControl,busy,onFeatureAction)
         }
         Spacer(Modifier.height(12.dp))
@@ -256,6 +256,7 @@ private fun RealVehicleControls(settings:RideSettings,monitor:MonitorSnapshot,bu
         Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(28.dp)) {
             Column(Modifier.padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 control.error?.let { Text(it,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodyMedium) }
+                control.message?.let { Text(it,style=MaterialTheme.typography.bodyMedium) }
                 if(control.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 val enabled = control.hasKey && !control.busy && !busy
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {

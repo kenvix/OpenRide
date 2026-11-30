@@ -99,8 +99,11 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
                 require(reply.data.size >= 16) { "Invalid authentication challenge" }
                 sessionKey = AimaCrypto.sha256(checkNotNull(ownerKey) + reply.data.copyOf(16)).copyOf(16)
             }
-            queryState()
             isAuthorized = true
+            try { queryState() }
+            catch(error: Exception) {
+                if(error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+            }
         } catch(error: Exception) { close(); throw error }
     }
 
@@ -122,11 +125,12 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
 
     @Synchronized override fun queryState() {
         val key = checkNotNull(sessionKey) { "Vehicle authentication is required" }
+        isLocked=null; isPowered=null
         val guard = exchange(2,8,byteArrayOf(),key).data
         require(guard.isNotEmpty() && guard.u8(0) in 0..3) { "Unknown vehicle guard state" }
+        isLocked = guard.u8(0) != 0
         val power = exchange(2,2,byteArrayOf(),key).data
         require(power.isNotEmpty() && power.u8(0) in 0..1) { "Unknown vehicle power state" }
-        isLocked = guard.u8(0) != 0
         isPowered = power.u8(0) == 1
     }
 
@@ -176,14 +180,42 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
 
     private fun control(command: Int, value: Int): VehicleDriver.Result {
         if(!isAuthorized) return VehicleDriver.Result.NOT_AUTHORIZED
+        var written=false
+        val deadline=System.nanoTime()+timeoutMs*1_000_000
+        val attemptTimeout=(timeoutMs/3).coerceAtLeast(1)
         return try {
             val payload = if(command == 4) byteArrayOf(1,3) else byteArrayOf(value.toByte())
-            val result = exchange(1,command,payload,checkNotNull(sessionKey)).data
-            require(result.isNotEmpty() && result.u8(0) == 0) { "Vehicle rejected command" }
-            queryState()
-            val confirmed = when(command) { 1 -> isLocked == (value != 0); 2 -> isPowered == (value != 0); else -> true }
-            if(confirmed) VehicleDriver.Result.CONFIRMED else VehicleDriver.Result.FAILED
-        } catch(_: Exception) { close(); VehicleDriver.Result.FAILED }
+            val reply=try {
+                exchange(1,command,payload,checkNotNull(sessionKey),attemptTimeout,onWritten={ written=true })
+            } catch(_: TimeoutException) { null }
+            if(reply != null) {
+                require(reply.data.isNotEmpty()) { "Empty vehicle command reply" }
+                if(reply.data.u8(0) != 0) throw VehicleCommandRejected(reply.data.u8(0))
+            }
+            if(command == 4) return if(reply != null) VehicleDriver.Result.CONFIRMED else VehicleDriver.Result.SENT
+            if(command == 1) { isLocked=null; isPowered=null } else isPowered=null
+            repeat(3) { attempt ->
+                val remaining=(deadline-System.nanoTime())/1_000_000
+                if(remaining <= 0) return@repeat
+                try {
+                    val data=exchange(2,if(command == 1) 8 else 2,byteArrayOf(),checkNotNull(sessionKey),minOf(remaining,attemptTimeout)).data
+                    require(data.isNotEmpty() && data.u8(0) in if(command == 1) 0..3 else 0..1) { "Unknown vehicle state" }
+                    if(command == 1) isLocked=data.u8(0) != 0 else isPowered=data.u8(0) == 1
+                    if(if(command == 1) isLocked == (value != 0) else isPowered == (value != 0)) return VehicleDriver.Result.CONFIRMED
+                } catch(_: TimeoutException) { }
+                val pause=minOf(500L,(timeoutMs/4).coerceAtLeast(1),((deadline-System.nanoTime())/1_000_000).coerceAtLeast(0))
+                if(attempt < 2 && pause > 0) Thread.sleep(pause)
+            }
+            VehicleDriver.Result.SENT
+        } catch(error: VehicleCommandRejected) { throw error }
+        catch(_: IllegalArgumentException) { close(); VehicleDriver.Result.FAILED }
+        catch(_: java.security.GeneralSecurityException) { close(); VehicleDriver.Result.FAILED }
+        catch(_: Exception) {
+            if(written) {
+                if(command == 1) { isLocked=null; isPowered=null } else if(command == 2) isPowered=null
+                VehicleDriver.Result.SENT
+            } else { close(); VehicleDriver.Result.FAILED }
+        }
     }
 
     /** Common control and query commands retain the opcodes defined by their characteristic. */
@@ -324,12 +356,13 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
     }
 
     private fun exchange(channel: Int, command: Int, data: ByteArray, key: ByteArray?, responseTimeoutMs: Long = timeoutMs,
-        cancelled: () -> Boolean = { false }, accepts: (ByteArray) -> Boolean = { true }): StandardReply {
+        cancelled: () -> Boolean = { false }, accepts: (ByteArray) -> Boolean = { true }, onWritten: () -> Unit = {}): StandardReply {
         if(cancelled()) throw AimaPatternCancelled()
         transport.selectChannel(channel)
         transport.discardResponses()
         val frames = StandardFrames()
         transport.write(codec.encode(command,data,key))
+        onWritten()
         val deadline = System.nanoTime()+responseTimeoutMs*1_000_000
         while(true) {
             if(cancelled()) throw AimaPatternCancelled()

@@ -28,6 +28,7 @@ private fun verifyStandardResetPayload(data: ByteArray, key: ByteArray) {
 }
 
 private data class StandardOracleReply(val command: Int, val data: ByteArray)
+private enum class StandardReplyCorruption { CRC, CIPHERTEXT }
 
 /** Independent wire oracle used by the synthetic vehicle; expected fixed frames are hard-coded below. */
 private object StandardTestOracle {
@@ -51,11 +52,17 @@ private object StandardTestOracle {
         return crc
     }
 
-    fun encode(command: Int, data: ByteArray = byteArrayOf(), key: ByteArray? = null): ByteArray {
+    fun encode(command: Int, data: ByteArray = byteArrayOf(), key: ByteArray? = null,
+        corruptCrc: Boolean = false, corruptCiphertext: Boolean = false): ByteArray {
         require(command in 0..255 && data.size <= 222)
         val crcInput = byteArrayOf((data.size + 2).toByte(), command.toByte(), 0) + data
-        val body = byteArrayOf(command.toByte(), (crc16(crcInput) and 255).toByte()) + data
+        val crc = (crc16(crcInput) and 255) xor (if (corruptCrc) 1 else 0)
+        val body = byteArrayOf(command.toByte(), crc.toByte()) + data
         val encoded = if (key == null) body else aes(body, key, encrypt = true)
+        if (corruptCiphertext) {
+            require(key != null && encoded.isNotEmpty())
+            encoded[0] = (encoded[0].toInt() xor 1).toByte()
+        }
         val padding = if (key == null) 0 else encoded.size - body.size
         val flags = (if (key == null) 0 else 0x80) or (padding and 0x8F)
         return byteArrayOf(flags.toByte(), encoded.size.toByte()) + encoded
@@ -104,6 +111,10 @@ private class StandardFakeTransport(
     initialPower: Int = 0,
     private val applyControlStateChanges: Boolean = true,
     private val corruptFactoryProof: Boolean = false,
+    private val suppressControlAck: Boolean = false,
+    private val rejectControlCommand: Int? = null,
+    private val rejectedControlCode: Int = 1,
+    private val controlReplyCorruption: StandardReplyCorruption? = null,
     private val readLimit: Int = Int.MAX_VALUE,
 ) : VehicleTransport {
     private var ownerKey = ownerKey?.copyOf()
@@ -120,8 +131,16 @@ private class StandardFakeTransport(
         private set
     var powerState = initialPower
         private set
+    var failNextGuardQuery = false
+    var failNextPowerQuery = false
+    var droppedGuardQueries = 0
     val observed = mutableListOf<StandardObservedMessage>()
     val selectedChannels = mutableListOf<Int>()
+
+    fun setGuardState(value: Int) {
+        require(value in 0..3)
+        guard = value
+    }
 
     private val authChallenge = standardHex("101112131415161718191A1B1C1D1E1F")
     private val bikeRandom = standardHex("A0A1A2A3A4A5A6A7A8A9AAABACADAEAF")
@@ -206,17 +225,33 @@ private class StandardFakeTransport(
 
     private fun handleGuardQuery(message: StandardObservedMessage) {
         check(message.encrypted && message.data.isEmpty())
+        if (droppedGuardQueries > 0) {
+            droppedGuardQueries--
+            return
+        }
+        if (failNextGuardQuery) {
+            failNextGuardQuery = false
+            return
+        }
         respond(message.command or 0x80, byteArrayOf(guard.toByte()), checkNotNull(sessionKey))
     }
 
     private fun handlePowerQuery(message: StandardObservedMessage) {
         check(message.encrypted && message.data.isEmpty())
+        if (failNextPowerQuery) {
+            failNextPowerQuery = false
+            return
+        }
         respond(message.command or 0x80, byteArrayOf(powerState.toByte()), checkNotNull(sessionKey))
     }
 
     private fun handleControl(message: StandardObservedMessage) {
         check(message.encrypted)
-        checkNotNull(sessionKey)
+        val key = checkNotNull(sessionKey)
+        if (message.command == rejectControlCommand) {
+            respond(message.command or 0x80, byteArrayOf(rejectedControlCode.toByte()), key)
+            return
+        }
         when (message.command) {
             1 -> {
                 check(message.data.size == 1 && message.data.u8(0) in 0..1)
@@ -229,7 +264,15 @@ private class StandardFakeTransport(
             4 -> check(message.data.contentEquals(byteArrayOf(1, 3)))
             else -> error("Unexpected control command ${message.command}")
         }
-        respond(message.command or 0x80, byteArrayOf(0), checkNotNull(sessionKey))
+        if (suppressControlAck) return
+        val reply = StandardTestOracle.encode(
+            message.command or 0x80,
+            byteArrayOf(0),
+            key,
+            corruptCrc = controlReplyCorruption == StandardReplyCorruption.CRC,
+            corruptCiphertext = controlReplyCorruption == StandardReplyCorruption.CIPHERTEXT,
+        )
+        pending += reply
     }
 
     private fun respond(command: Int, data: ByteArray, key: ByteArray?) {
@@ -237,7 +280,8 @@ private class StandardFakeTransport(
     }
 
     override fun read(timeoutMs: Long): ByteArray {
-        check(timeoutMs > 0 && pending.isNotEmpty()) { "Fake vehicle has no queued reply" }
+        check(timeoutMs > 0)
+        if (pending.isEmpty()) throw java.util.concurrent.TimeoutException("Fake vehicle reply timed out")
         val size = minOf(readLimit, pending.size)
         return pending.copyOfRange(0, size).also { pending = pending.copyOfRange(size, pending.size) }
     }
@@ -357,6 +401,22 @@ fun runStandardProtocolChecks() {
             driver.close()
             check(transport.closed)
         },
+        "missing initial power query preserves authentication and allows a confirmed unlock" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey).also {
+                it.failNextPowerQuery = true
+            }
+            val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 120)
+            driver.authenticate()
+            check(driver.isAuthorized)
+            check(driver.isLocked == true)
+            check(driver.isPowered == null)
+            check(driver.unlock() == VehicleDriver.Result.CONFIRMED)
+            check(driver.isLocked == false)
+            check(transport.observed.count { it.channel == 1 && it.command == 1 } == 1)
+            driver.close()
+        },
         "K0 enrollment verifies bike proof and reports the derived K1" to {
             val factoryKey = standardHex("102132435465768798A9BACBDCEDFE0F")
             val credentials = VehicleCredentials(AimaProtocol.STANDARD, k0 = standardHex(factoryKey).lowercase())
@@ -396,8 +456,9 @@ fun runStandardProtocolChecks() {
             var established: VehicleCredentials? = null
             val driver = AimaStandardVehicleDriver(credentials, transport, allowEnrollment = true,
                 onKeyEstablished = { established = it }, timeoutMs = 500)
-            standardExpectFailure { driver.authenticate() }
-            check(!driver.isAuthorized && transport.closed)
+            driver.authenticate()
+            check(driver.isAuthorized && !transport.closed)
+            check(driver.isLocked == null && driver.isPowered == null)
             val bind = transport.observed.single { it.channel == 0 && it.command == 1 }
             val phoneRandom = bind.data.copyOfRange(0, 16)
             val bikeRandom = standardHex("A0A1A2A3A4A5A6A7A8A9AAABACADAEAF")
@@ -407,17 +468,127 @@ fun runStandardProtocolChecks() {
             check(transport.observed.any { it.channel == 0 && it.command == 2 })
             check(transport.observed.any { it.channel == 2 && it.command == 8 })
         },
-        "control acknowledgement without state confirmation reports failure" to {
+        "control acknowledgement without target-state confirmation reports sent and writes once" to {
             val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
             val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
             val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey,
                 initialGuard = 1, applyControlStateChanges = false, readLimit = 9)
             val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 500)
             driver.authenticate()
-            check(driver.unlock() == VehicleDriver.Result.FAILED)
+            val previousGuardQueries = transport.observed.count { it.channel == 2 && it.command == 8 }
+            check(driver.unlock() == VehicleDriver.Result.SENT)
             check(driver.isLocked == true)
-            check(transport.observed.any { it.channel == 1 && it.command == 1 && it.data.contentEquals(byteArrayOf(0)) })
+            check(transport.observed.count { it.channel == 1 && it.command == 1 && it.data.contentEquals(byteArrayOf(0)) } == 1)
+            check(transport.observed.count { it.channel == 2 && it.command == 8 } in (previousGuardQueries + 1)..(previousGuardQueries + 3))
             driver.close()
+        },
+        "state confirmation succeeds after a control acknowledgement timeout" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey, suppressControlAck = true)
+            val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 500)
+            driver.authenticate()
+            check(driver.unlock() == VehicleDriver.Result.CONFIRMED)
+            check(driver.isLocked == false)
+            check(transport.observed.count { it.channel == 1 && it.command == 1 } == 1)
+            driver.close()
+        },
+        "guard and power controls confirm from only their corresponding state" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val unlockTransport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey, suppressControlAck = true)
+            val unlockDriver = AimaStandardVehicleDriver(credentials, unlockTransport, timeoutMs = 500)
+            unlockDriver.authenticate()
+            val priorPowerQueries = unlockTransport.observed.count { it.channel == 2 && it.command == 2 }
+            unlockTransport.failNextPowerQuery = true
+            check(unlockDriver.unlock() == VehicleDriver.Result.CONFIRMED)
+            check(unlockDriver.isLocked == false)
+            check(unlockTransport.observed.count { it.channel == 2 && it.command == 2 } == priorPowerQueries)
+            unlockDriver.close()
+
+            val powerTransport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey)
+            val powerDriver = AimaStandardVehicleDriver(credentials, powerTransport, timeoutMs = 500)
+            powerDriver.authenticate()
+            val priorGuardQueries = powerTransport.observed.count { it.channel == 2 && it.command == 8 }
+            powerTransport.failNextGuardQuery = true
+            check(powerDriver.power(true) == VehicleDriver.Result.CONFIRMED)
+            check(powerDriver.isPowered == true)
+            check(powerTransport.observed.count { it.channel == 2 && it.command == 8 } == priorGuardQueries)
+            powerDriver.close()
+        },
+        "state query retains guard confirmed before power query failure" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey)
+            val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 250)
+            driver.authenticate()
+            transport.setGuardState(0)
+            transport.failNextPowerQuery = true
+            check(runCatching { driver.queryState() }.isFailure)
+            check(driver.isLocked == false)
+            check(driver.isPowered == null)
+            driver.close()
+        },
+        "missing target-state replies after acknowledgement report sent without another write" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey)
+            val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 500)
+            driver.authenticate()
+            val previousGuardQueries = transport.observed.count { it.channel == 2 && it.command == 8 }
+            transport.droppedGuardQueries = 3
+            check(driver.unlock() == VehicleDriver.Result.SENT)
+            check(driver.isLocked == null)
+            check(transport.observed.count { it.channel == 1 && it.command == 1 } == 1)
+            check(transport.observed.count { it.channel == 2 && it.command == 8 } in (previousGuardQueries + 1)..(previousGuardQueries + 3))
+            driver.close()
+        },
+        "vehicle explicitly rejects a control command" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey,
+                rejectControlCommand = 1, rejectedControlCode = 0x2A)
+            val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 500)
+            driver.authenticate()
+            val rejection = runCatching { driver.unlock() }.exceptionOrNull()
+            check(rejection is VehicleCommandRejected && rejection.status == 0x2A)
+            check(driver.isLocked == true)
+            check(transport.observed.count { it.channel == 1 && it.command == 1 } == 1)
+            driver.close()
+        },
+        "damaged control acknowledgement CRC or ciphertext remains failed" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            for (corruption in listOf(StandardReplyCorruption.CRC, StandardReplyCorruption.CIPHERTEXT)) {
+                val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey,
+                    controlReplyCorruption = corruption)
+                val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 500)
+                driver.authenticate()
+                check(driver.unlock() == VehicleDriver.Result.FAILED)
+                check(transport.observed.count { it.channel == 1 && it.command == 1 } == 1)
+                driver.close()
+            }
+        },
+        "automatic unlock does not retry a sent command during the same approach" to {
+            val driver = object : VehicleDriver {
+                override val supportsUnlock = true
+                override val isAuthorized = true
+                override val isLocked: Boolean? = true
+                var writes = 0
+                override fun unlock(): VehicleDriver.Result {
+                    writes++
+                    return VehicleDriver.Result.SENT
+                }
+            }
+            val controller = AutoUnlockController(driver, cooldownMs = 0).also { it.enabled = true }
+            check(controller.onEvent(ProximityEvent.NEAR, 0) == AutoUnlockController.Outcome.SENT)
+            check(controller.onEvent(ProximityEvent.NEAR, 1) == AutoUnlockController.Outcome.IGNORED)
+            check(controller.onEvent(ProximityEvent.LOST, 2) == AutoUnlockController.Outcome.IGNORED)
+            check(controller.onEvent(ProximityEvent.NEAR, 3) == AutoUnlockController.Outcome.IGNORED)
+            check(driver.writes == 1)
+            check(controller.onEvent(ProximityEvent.AWAY, 4) == AutoUnlockController.Outcome.IGNORED)
+            check(controller.onEvent(ProximityEvent.NEAR, 5) == AutoUnlockController.Outcome.SENT)
+            check(driver.writes == 2)
         },
         "STANDARD_2_1 selects the standard driver" to {
             val key = "00112233445566778899aabbccddeeff"

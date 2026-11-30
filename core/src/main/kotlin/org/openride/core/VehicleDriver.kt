@@ -7,7 +7,7 @@ interface VehicleDriver {
     /** Null until the current authenticated session confirms lock state. */
     val isLocked: Boolean?
     fun unlock(): Result
-    enum class Result { CONFIRMED, UNAVAILABLE, NOT_AUTHORIZED, FAILED }
+    enum class Result { CONFIRMED, SENT, UNAVAILABLE, NOT_AUTHORIZED, FAILED }
 }
 
 object UnavailableVehicle : VehicleDriver {
@@ -32,7 +32,7 @@ class DemoVehicle : VehicleDriver {
 
 /** A fresh automatic attempt requires an observed departure; loss of signal does not rearm. */
 class AutoUnlockController(private val driver: VehicleDriver, cooldownMs: Long = 60000) {
-    enum class Outcome { IGNORED, UNAVAILABLE, NOT_AUTHORIZED, COOLDOWN, CONFIRMED, FAILED }
+    enum class Outcome { IGNORED, UNAVAILABLE, NOT_AUTHORIZED, COOLDOWN, CONFIRMED, SENT, FAILED }
     private var cooldownMs = cooldownMs
     init { require(cooldownMs >= 0) }
     fun reconfigureCooldown(value: Long) { require(value >= 0); cooldownMs = value }
@@ -53,6 +53,7 @@ class AutoUnlockController(private val driver: VehicleDriver, cooldownMs: Long =
             lastAttempt = now
             when (driver.unlock()) {
                 VehicleDriver.Result.CONFIRMED -> Outcome.CONFIRMED
+                VehicleDriver.Result.SENT -> Outcome.SENT
                 VehicleDriver.Result.UNAVAILABLE -> Outcome.UNAVAILABLE
                 VehicleDriver.Result.NOT_AUTHORIZED -> Outcome.NOT_AUTHORIZED
                 VehicleDriver.Result.FAILED -> Outcome.FAILED
