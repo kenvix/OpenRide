@@ -1,0 +1,438 @@
+package org.openride.core
+
+import java.nio.charset.StandardCharsets.US_ASCII
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
+
+private fun standardHex(value: String): ByteArray = ByteArray(value.length / 2) {
+    value.substring(it * 2, it * 2 + 2).toInt(16).toByte()
+}
+
+private fun standardHex(value: ByteArray): String = value.joinToString("") { "%02X".format(it.toInt() and 255) }
+
+private fun standardAssertBytes(expected: ByteArray, actual: ByteArray) {
+    check(expected.contentEquals(actual)) {
+        "Expected ${standardHex(expected)}, got ${standardHex(actual)}"
+    }
+}
+
+private fun standardExpectFailure(block: () -> Unit) {
+    check(runCatching(block).isFailure) { "Expected operation to fail" }
+}
+
+private data class StandardOracleReply(val command: Int, val data: ByteArray)
+
+/** Independent wire oracle used by the synthetic vehicle; expected fixed frames are hard-coded below. */
+private object StandardTestOracle {
+    private val crcTable = IntArray(256) { tableIndex ->
+        var value = tableIndex shl 8
+        repeat(8) {
+            value = if (value and 0x8000 != 0) ((value shl 1) xor 0xA8B3) and 0xFFFF
+            else (value shl 1) and 0xFFFF
+        }
+        value
+    }
+
+    fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
+
+    fun crc16(data: ByteArray): Int {
+        var crc = 0
+        data.forEach { value ->
+            val index = ((crc ushr 8) xor (value.toInt() and 255)) and 255
+            crc = ((crc shl 8) xor crcTable[index]) and 0xFFFF
+        }
+        return crc
+    }
+
+    fun encode(command: Int, data: ByteArray = byteArrayOf(), key: ByteArray? = null): ByteArray {
+        require(command in 0..255 && data.size <= 222)
+        val crcInput = byteArrayOf((data.size + 2).toByte(), command.toByte(), 0) + data
+        val body = byteArrayOf(command.toByte(), (crc16(crcInput) and 255).toByte()) + data
+        val encoded = if (key == null) body else aes(body, key, encrypt = true)
+        val padding = if (key == null) 0 else encoded.size - body.size
+        val flags = (if (key == null) 0 else 0x80) or (padding and 0x8F)
+        return byteArrayOf(flags.toByte(), encoded.size.toByte()) + encoded
+    }
+
+    fun decode(packet: ByteArray, key: ByteArray? = null, requireEncryption: Boolean = key != null): StandardOracleReply {
+        require(packet.size >= 4 && packet.u8(1) + 2 == packet.size)
+        require(packet.u8(0) and 0x70 == 0)
+        val encrypted = packet.u8(0) and 0x80 != 0
+        require(encrypted || !requireEncryption)
+        val body = if (encrypted) aes(packet.copyOfRange(2, packet.size), checkNotNull(key), encrypt = false)
+        else packet.copyOfRange(2, packet.size)
+        require(body.size >= 2)
+        val actualPadding = packet.size - 2 - body.size
+        val flaggedPadding = packet.u8(0) and 0x7F
+        require(if (encrypted) flaggedPadding == actualPadding || (flaggedPadding == 0 && actualPadding == 16)
+        else flaggedPadding == 0)
+        val crcInput = byteArrayOf(body.size.toByte(), body[0], 0) + body.copyOfRange(2, body.size)
+        require((crc16(crcInput) and 255) == body.u8(1))
+        return StandardOracleReply(body.u8(0), body.copyOfRange(2, body.size))
+    }
+
+    private fun aes(data: ByteArray, key: ByteArray, encrypt: Boolean): ByteArray {
+        require(key.size == 16)
+        return Cipher.getInstance("AES/ECB/PKCS5Padding").run {
+            init(if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
+            doFinal(data)
+        }
+    }
+}
+
+private fun ByteArray.u8(index: Int): Int = this[index].toInt() and 255
+
+private data class StandardObservedMessage(
+    val channel: Int,
+    val command: Int,
+    val data: ByteArray,
+    val encrypted: Boolean,
+)
+
+private class StandardFakeTransport(
+    private val enrollment: Boolean,
+    ownerKey: ByteArray? = null,
+    factoryKey: ByteArray? = null,
+    initialGuard: Int = 1,
+    initialPower: Int = 0,
+    private val applyControlStateChanges: Boolean = true,
+    private val corruptFactoryProof: Boolean = false,
+    private val readLimit: Int = Int.MAX_VALUE,
+) : VehicleTransport {
+    private var ownerKey = ownerKey?.copyOf()
+    private val factoryKey = factoryKey?.copyOf()
+    private var phoneRandom: ByteArray? = null
+    private var sessionKey: ByteArray? = null
+    private var channel = 0
+    private var pending = byteArrayOf()
+    private var resetSeen = false
+    private var connected = false
+    var closed = false
+        private set
+    var guard = initialGuard
+        private set
+    var powerState = initialPower
+        private set
+    val observed = mutableListOf<StandardObservedMessage>()
+    val selectedChannels = mutableListOf<Int>()
+
+    private val authChallenge = standardHex("101112131415161718191A1B1C1D1E1F")
+    private val bikeRandom = standardHex("A0A1A2A3A4A5A6A7")
+    private val bindChallenge = standardHex("202122232425262728292A2B2C2D2E2F")
+
+    override fun connect() {
+        check(!closed)
+        connected = true
+    }
+
+    override fun selectChannel(channel: Int) {
+        check(connected)
+        require(channel in 0..2)
+        this.channel = channel
+        selectedChannels += channel
+    }
+
+    override fun discardResponses() {
+        pending = byteArrayOf()
+    }
+
+    override fun write(packet: ByteArray) {
+        check(connected)
+        val encrypted = packet.u8(0) and 0x80 != 0
+        val key = if (!encrypted) null else when (channel) {
+            0 -> checkNotNull(ownerKey) { "No owner key is available for the bind channel" }
+            1, 2 -> checkNotNull(sessionKey) { "No session key is available for this channel" }
+            else -> error("Unexpected encrypted channel $channel")
+        }
+        val request = StandardTestOracle.decode(packet, key, requireEncryption = encrypted)
+        val message = StandardObservedMessage(channel, request.command, request.data, encrypted)
+        observed += message
+
+        when {
+            channel == 0 && request.command == 5 -> handleReset(message)
+            channel == 0 && request.command == 3 -> handleOwnerAuth(message)
+            channel == 0 && request.command == 1 && enrollment -> handleBind(message)
+            channel == 0 && request.command == 2 && enrollment -> handleBindConfirmation(message)
+            channel == 2 && request.command == 8 -> handleGuardQuery(message)
+            channel == 2 && request.command == 2 -> handlePowerQuery(message)
+            channel == 1 -> handleControl(message)
+            else -> error("Unexpected vehicle request on channel $channel: command ${request.command}")
+        }
+    }
+
+    private fun handleReset(message: StandardObservedMessage) {
+        check(!enrollment && !message.encrypted)
+        val key = checkNotNull(ownerKey)
+        check(message.data.size == 48)
+        val random = message.data.copyOfRange(32, 48)
+        standardAssertBytes(StandardTestOracle.sha256(random + key), message.data.copyOfRange(0, 32))
+        resetSeen = true
+    }
+
+    private fun handleOwnerAuth(message: StandardObservedMessage) {
+        check(!enrollment && resetSeen && message.encrypted)
+        check(message.data.contentEquals(byteArrayOf(0)))
+        val key = checkNotNull(ownerKey)
+        sessionKey = StandardTestOracle.sha256(key + authChallenge.copyOfRange(0, 8)).copyOf(16)
+        respond(message.command or 0x80, authChallenge, key)
+    }
+
+    private fun handleBind(message: StandardObservedMessage) {
+        check(enrollment && !message.encrypted)
+        val factory = checkNotNull(factoryKey)
+        check(message.data.size == 48)
+        val random = message.data.copyOfRange(32, 48)
+        standardAssertBytes(StandardTestOracle.sha256(factory + random), message.data.copyOfRange(0, 32))
+        phoneRandom = random
+        val proof = StandardTestOracle.sha256(bikeRandom + factory).copyOf(16)
+        if (corruptFactoryProof) proof[0] = (proof[0].toInt() xor 1).toByte()
+        ownerKey = StandardTestOracle.sha256(random + bikeRandom + factory).copyOf(16)
+        respond(message.command or 0x80, bikeRandom + proof, null)
+    }
+
+    private fun handleBindConfirmation(message: StandardObservedMessage) {
+        check(enrollment && message.encrypted)
+        check(message.data.contentEquals(byteArrayOf(0)))
+        val key = checkNotNull(ownerKey)
+        check(phoneRandom != null)
+        sessionKey = StandardTestOracle.sha256(key + bindChallenge.copyOfRange(0, 8)).copyOf(16)
+        respond(message.command or 0x80, bindChallenge, key)
+    }
+
+    private fun handleGuardQuery(message: StandardObservedMessage) {
+        check(message.encrypted && message.data.isEmpty())
+        respond(message.command or 0x80, byteArrayOf(guard.toByte()), checkNotNull(sessionKey))
+    }
+
+    private fun handlePowerQuery(message: StandardObservedMessage) {
+        check(message.encrypted && message.data.isEmpty())
+        respond(message.command or 0x80, byteArrayOf(powerState.toByte()), checkNotNull(sessionKey))
+    }
+
+    private fun handleControl(message: StandardObservedMessage) {
+        check(message.encrypted)
+        checkNotNull(sessionKey)
+        when (message.command) {
+            1 -> {
+                check(message.data.size == 1 && message.data.u8(0) in 0..1)
+                if (applyControlStateChanges) guard = message.data.u8(0)
+            }
+            2 -> {
+                check(message.data.size == 1 && message.data.u8(0) in 0..1)
+                if (applyControlStateChanges) powerState = message.data.u8(0)
+            }
+            4 -> check(message.data.contentEquals(byteArrayOf(1, 3)))
+            else -> error("Unexpected control command ${message.command}")
+        }
+        respond(message.command or 0x80, byteArrayOf(0), checkNotNull(sessionKey))
+    }
+
+    private fun respond(command: Int, data: ByteArray, key: ByteArray?) {
+        pending += StandardTestOracle.encode(command, data, key)
+    }
+
+    override fun read(timeoutMs: Long): ByteArray {
+        check(timeoutMs > 0 && pending.isNotEmpty()) { "Fake vehicle has no queued reply" }
+        val size = minOf(readLimit, pending.size)
+        return pending.copyOfRange(0, size).also { pending = pending.copyOfRange(size, pending.size) }
+    }
+
+    override fun close() {
+        closed = true
+        connected = false
+    }
+}
+
+fun runStandardProtocolChecks() {
+    val checks = linkedMapOf<String, () -> Unit>(
+        "CRC, plaintext frame, and encrypted golden frame" to {
+            val codec = AimaStandardCodec()
+            val crcInput = standardHex("0325005A")
+            check(codec.crc16(crcInput) == 0xC895) { "Unexpected CRC-16 value" }
+
+            val plaintextGolden = standardHex("000325955A")
+            standardAssertBytes(plaintextGolden, codec.encode(0x25, standardHex("5A")))
+            val plaintextReply = codec.decode(plaintextGolden)
+            check(plaintextReply.command == 0x25)
+            standardAssertBytes(standardHex("5A"), plaintextReply.data)
+
+            val key = standardHex("000102030405060708090A0B0C0D0E0F")
+            val encryptedGolden = standardHex("8D10A6BB8F09EF154E05693E2C3ECF43176E")
+            standardAssertBytes(encryptedGolden, codec.encode(0x25, standardHex("5A"), key))
+            val encryptedReply = codec.decode(encryptedGolden, key)
+            check(encryptedReply.command == 0x25)
+            standardAssertBytes(standardHex("5A"), encryptedReply.data)
+        },
+        "NIST AES-128 ECB known answer" to {
+            val key = standardHex("2B7E151628AED2A6ABF7158809CF4F3C")
+            val plaintext = standardHex("6BC1BEE22E409F96E93D7E117393172A")
+            val cipher = Cipher.getInstance("AES/ECB/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
+            standardAssertBytes(standardHex("3AD77BB40D7A3660A89ECAF32466EF97"), cipher.doFinal(plaintext))
+        },
+        "SHA-256 known answer used by vehicle key derivation" to {
+            standardAssertBytes(
+                standardHex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"),
+                StandardTestOracle.sha256("abc".toByteArray(US_ASCII)),
+            )
+        },
+        "decoder rejects bad CRC, tampered ciphertext, invalid length, and plaintext auth reply" to {
+            val codec = AimaStandardCodec()
+            val plaintextGolden = standardHex("000325955A")
+            val badCrc = plaintextGolden.copyOf().also { it[3] = (it[3].toInt() xor 1).toByte() }
+            standardExpectFailure { codec.decode(badCrc) }
+
+            val key = standardHex("000102030405060708090A0B0C0D0E0F")
+            val encrypted = codec.encode(0x25, ByteArray(24) { it.toByte() }, key)
+            val tampered = encrypted.copyOf().also { it[2] = (it[2].toInt() xor 1).toByte() }
+            standardExpectFailure { codec.decode(tampered, key) }
+
+            val invalidLength = plaintextGolden.copyOf().also { it[1] = (it[1].toInt() + 1).toByte() }
+            standardExpectFailure { codec.decode(invalidLength) }
+            standardExpectFailure {
+                codec.decode(StandardTestOracle.encode(0x83, byteArrayOf(1)), key, requireEncryption = true)
+            }
+        },
+        "encrypted block-aligned body accepts the protocol zero padding flag" to {
+            val codec = AimaStandardCodec()
+            val key = standardHex("000102030405060708090A0B0C0D0E0F")
+            val data = ByteArray(14) { (it + 1).toByte() }
+            val packet = codec.encode(0x31, data, key)
+            check(packet.u8(0) == 0x80)
+            check(codec.decode(packet, key).data.contentEquals(data))
+        },
+        "frame assembler handles fragments and combined packets" to {
+            val first = standardHex("000325955A")
+            val second = standardHex("8D10A6BB8F09EF154E05693E2C3ECF43176E")
+            val frames = StandardFrames()
+            check(frames.append(first.copyOfRange(0, 3)).isEmpty())
+            val parsed = frames.append(first.copyOfRange(3, first.size) + second)
+            check(parsed.size == 2)
+            standardAssertBytes(first, parsed[0])
+            standardAssertBytes(second, parsed[1])
+            standardExpectFailure { StandardFrames().append(byteArrayOf()) }
+            standardExpectFailure { StandardFrames().append(byteArrayOf(0, 1)) }
+        },
+        "K1 resume validates reset proof, auth nonce, queries, and control mappings" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey, readLimit = 7)
+            val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 500)
+            driver.authenticate()
+            check(driver.isAuthorized)
+            check(driver.isLocked == true && driver.isPowered == false)
+
+            check(driver.unlock() == VehicleDriver.Result.CONFIRMED)
+            check(driver.isLocked == false)
+            check(driver.power(true) == VehicleDriver.Result.CONFIRMED)
+            check(driver.isPowered == true)
+            check(driver.find() == VehicleDriver.Result.CONFIRMED)
+            check(driver.lock() == VehicleDriver.Result.CONFIRMED)
+            check(driver.isLocked == true)
+
+            val reset = transport.observed.first()
+            val auth = transport.observed[1]
+            check(reset.channel == 0 && reset.command == 5 && !reset.encrypted)
+            check(reset.data.size == 48)
+            check(auth.channel == 0 && auth.command == 3 && auth.encrypted)
+            standardAssertBytes(byteArrayOf(0), auth.data)
+            val find = transport.observed.single { it.channel == 1 && it.command == 4 }
+            standardAssertBytes(byteArrayOf(1, 3), find.data)
+            check(transport.observed.any { it.channel == 2 && it.command == 8 && it.encrypted })
+            check(transport.observed.any { it.channel == 2 && it.command == 2 && it.encrypted })
+            check(transport.selectedChannels.first() == 0)
+            driver.close()
+            check(transport.closed)
+        },
+        "K0 enrollment verifies bike proof and reports the derived K1" to {
+            val factoryKey = standardHex("102132435465768798A9BACBDCEDFE0F")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k0 = standardHex(factoryKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = true, factoryKey = factoryKey, readLimit = 5)
+            var established: VehicleCredentials? = null
+            val driver = AimaStandardVehicleDriver(credentials, transport, allowEnrollment = true,
+                onKeyEstablished = { established = it }, timeoutMs = 500)
+            driver.authenticate()
+            check(driver.isAuthorized && driver.isLocked == true && driver.isPowered == false)
+            val bind = transport.observed.first()
+            check(bind.channel == 0 && bind.command == 1 && !bind.encrypted)
+            check(bind.data.size == 48)
+            val confirmation = transport.observed.single { it.channel == 0 && it.command == 2 }
+            check(confirmation.encrypted)
+            standardAssertBytes(byteArrayOf(0), confirmation.data)
+
+            val phoneRandom = bind.data.copyOfRange(32, 48)
+            val bikeRandom = standardHex("A0A1A2A3A4A5A6A7")
+            val expectedOwnerKey = StandardTestOracle.sha256(phoneRandom + bikeRandom + factoryKey).copyOf(16)
+            val saved = checkNotNull(established)
+            standardAssertBytes(expectedOwnerKey, standardHex(checkNotNull(saved.k1)))
+            driver.close()
+        },
+        "K0 enrollment rejects an invalid bike proof before confirmation" to {
+            val factoryKey = standardHex("102132435465768798A9BACBDCEDFE0F")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k0 = standardHex(factoryKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = true, factoryKey = factoryKey, corruptFactoryProof = true)
+            val driver = AimaStandardVehicleDriver(credentials, transport, allowEnrollment = true, timeoutMs = 500)
+            standardExpectFailure { driver.authenticate() }
+            check(!driver.isAuthorized && transport.closed)
+            check(transport.observed.none { it.channel == 0 && it.command == 2 })
+        },
+        "confirmed binding saves K1 before a later state-query failure" to {
+            val factoryKey = standardHex("102132435465768798A9BACBDCEDFE0F")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k0 = standardHex(factoryKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = true, factoryKey = factoryKey, initialGuard = 9)
+            var established: VehicleCredentials? = null
+            val driver = AimaStandardVehicleDriver(credentials, transport, allowEnrollment = true,
+                onKeyEstablished = { established = it }, timeoutMs = 500)
+            standardExpectFailure { driver.authenticate() }
+            check(!driver.isAuthorized && transport.closed)
+            val bind = transport.observed.single { it.channel == 0 && it.command == 1 }
+            val phoneRandom = bind.data.copyOfRange(32, 48)
+            val bikeRandom = standardHex("A0A1A2A3A4A5A6A7")
+            val expectedOwnerKey = StandardTestOracle.sha256(phoneRandom + bikeRandom + factoryKey).copyOf(16)
+            val saved = checkNotNull(established)
+            standardAssertBytes(expectedOwnerKey, standardHex(checkNotNull(saved.k1)))
+            check(transport.observed.any { it.channel == 0 && it.command == 2 })
+            check(transport.observed.any { it.channel == 2 && it.command == 8 })
+        },
+        "control acknowledgement without state confirmation reports failure" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey,
+                initialGuard = 1, applyControlStateChanges = false, readLimit = 9)
+            val driver = AimaStandardVehicleDriver(credentials, transport, timeoutMs = 500)
+            driver.authenticate()
+            check(driver.unlock() == VehicleDriver.Result.FAILED)
+            check(driver.isLocked == true)
+            check(transport.observed.any { it.channel == 1 && it.command == 1 && it.data.contentEquals(byteArrayOf(0)) })
+            driver.close()
+        },
+        "STANDARD_2_1 selects the standard driver" to {
+            val key = "00112233445566778899aabbccddeeff"
+            val driver = vehicleDriver(VehicleCredentials(AimaProtocol.STANDARD_2_1, k1 = key),
+                StandardFakeTransport(enrollment = false, ownerKey = standardHex(key)))
+            check(driver is AimaStandardVehicleDriver)
+            driver.authenticate()
+            check(driver.isAuthorized && driver.isLocked == true)
+            check(driver.unlock() == VehicleDriver.Result.CONFIRMED)
+            check(driver.isLocked == false)
+            driver.close()
+        },
+    )
+
+    checks.forEach { (name, test) ->
+        test()
+        println("PASS standard $name")
+    }
+    println("${checks.size} standard protocol checks passed")
+}
+
+internal data class FeatureOracleReply(val command: Int, val data: ByteArray)
+
+internal fun featureOracleEncode(command: Int, data: ByteArray, key: ByteArray?): ByteArray =
+    StandardTestOracle.encode(command, data, key)
+
+internal fun featureOracleDecode(packet: ByteArray, key: ByteArray?, requireEncryption: Boolean): FeatureOracleReply =
+    StandardTestOracle.decode(packet, key, requireEncryption).let { FeatureOracleReply(it.command, it.data) }
+
+internal fun featureOracleSha256(data: ByteArray): ByteArray = StandardTestOracle.sha256(data)
