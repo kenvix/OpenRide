@@ -54,6 +54,17 @@ internal class RealVehicleControl(private val context: Context) {
             } catch(_: Exception) { repo.notify("无法导入钥匙，请检查车辆地址、协议类型和钥匙内容") }
         }
     } }
+    suspend fun saveCloudKey(address: String, credentials: VehicleCredentials) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val existing=runCatching { keys.read(address) }.getOrNull()
+            val merged=if(credentials.k1 == null && credentials.k0 != null && existing?.protocol == credentials.protocol &&
+                credentials.k0.equals(existing.k0,true) && existing.k1 != null) {
+                VehicleCredentials(credentials.protocol,credentials.userId,credentials.bluetoothKey,credentials.k0,existing.k1,credentials.bindingType)
+            } else credentials
+            keys.save(address,merged)
+            if(repo.settings.value.selected == address) state.value=ControlSnapshot(address=address,hasKey=true,protocol=merged.protocol)
+        }
+    }
     suspend fun forget(address: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             keys.remove(address)

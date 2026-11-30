@@ -54,6 +54,12 @@ class RideApplication : Application() {
     val repository by lazy { RideRepository(this) }
     internal val registration by lazy { PresenceRegistration(this) }
     internal val control by lazy { RealVehicleControl(this) }
+    internal val cloudAccounts by lazy {
+        val keys=VehicleKeyStore(this)
+        val known: (String) -> VehicleProtocol? = { address -> runCatching { keys.read(address)?.protocol }.getOrNull() }
+        CloudAccountController(this,mapOf(VehicleBrand.AIMA to AimaCloudClient(existingProtocol=known),
+            VehicleBrand.YADEA to YadeaCloudClient(CloudDeviceIdentity.get(this),existingProtocol=known)),control::saveCloudKey)
+    }
 }
 internal val Context.rideRepository get() = (applicationContext as RideApplication).repository
 

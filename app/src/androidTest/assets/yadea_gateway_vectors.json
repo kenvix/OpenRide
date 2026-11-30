@@ -1,0 +1,10 @@
+[
+  {
+    "plain": "gatewayTimestamp=1700000000000&json={\"mobile\":\"10000000000\",\"code\":\"123456\",\"loginAppType\":1,\"registrationId\":null,\"vendorPushId\":\"\",\"_gateway\":\"True\"}",
+    "cipher": "qmdb2ir3RrsMTaaxCXxvsYQzP6y8w98YEWUdS6Vw0ScXZo+Dxqv6tLviqGNxTuaU9zdT38t45GycDNtBlB+g78/EtJbI1F8/u4Ybo3UgkUv5DqOtoB7NVj4kU+aHSNdLB8q6xOguEFyWhH+Eu5ADb8G4fn0ZepfZzGAkq6bctHy0NtN5okgw05hYKceV1O5T3m+CFvPS4nFcx7kPttCnBw=="
+  },
+  {
+    "plain": "{\"success\":true,\"code\":\"000000\",\"data\":{\"token\":\"synthetic-session-token\",\"userId\":\"synthetic-user\"}}",
+    "cipher": "lZd9JPEjey3DJW9TqmXeF+pkDEPr2XMb7tRUFm8DEjzc67un/Q0rAgLo/liiQuYnai6UfiA+3PmxLIp0s0FrE7OZxrsFfj5UYy0R6kvVoqbhkZ3ABQaUiAmXX6r9fRJJ6duU4LP1pFi6js6KL6i5YA=="
+  }
+]

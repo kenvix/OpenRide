@@ -1,0 +1,107 @@
+package org.openride.app
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import org.openride.core.VehicleBrand
+import org.openride.core.VehicleProtocol
+
+internal val VehicleBrand.cloudTitle: String get()=when(this) { VehicleBrand.AIMA -> "爱玛出行"; VehicleBrand.YADEA -> "雅迪智行" }
+
+@Composable
+internal fun CloudAccountPanel(accounts: Map<VehicleBrand,CloudAccountView>, associated: Set<String>, enabled: Boolean,
+    onSendCode: (VehicleBrand,String) -> Unit, onLogin: (VehicleBrand,String,String) -> Unit,
+    onRefresh: (VehicleBrand) -> Unit, onLogout: (VehicleBrand) -> Unit, onAssociate: (String) -> Unit,
+    onChooseProtocol: (VehicleBrand,String,VehicleProtocol) -> Unit = { _,_,_ -> },
+    onCaptchaReply: (VehicleBrand,CloudCaptchaReply,(Boolean) -> Unit) -> Unit = { _,_,done -> done(false) },
+    onCancelCaptcha: (VehicleBrand) -> Unit = {}) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var brandName by rememberSaveable { mutableStateOf(VehicleBrand.AIMA.name) }
+    var loginDialog by remember { mutableStateOf(false) }
+    val brand=VehicleBrand.valueOf(brandName)
+    val account=accounts[brand] ?: CloudAccountView()
+    LaunchedEffect(account.loggedIn) { if(account.loggedIn) loginDialog=false }
+    OutlinedCard(modifier=Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick={expanded=!expanded},modifier=Modifier.fillMaxWidth().testTag("cloudAccounts")) { Text("账号登录与车辆同步") }
+            if(expanded) {
+                ChoiceMenu("官方账号",brand.cloudTitle,VehicleBrand.entries.map { it.cloudTitle },enabled && !account.busy) { title ->
+                    brandName=VehicleBrand.entries.first { it.cloudTitle == title }.name
+                }
+                Text("登录后自动获取已绑定车辆和蓝牙钥匙。",style=MaterialTheme.typography.bodyMedium)
+                if(account.loggedIn) {
+                    Text("已登录：${account.account}")
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick={onRefresh(brand)},enabled=enabled && !account.busy,modifier=Modifier.testTag("cloudRefresh")) { Text("同步车辆") }
+                        TextButton(onClick={onLogout(brand)},enabled=enabled && !account.busy) { Text("退出账号") }
+                    }
+                    Text("退出账号后，已保存的车辆钥匙仍可离线使用。移除车辆可同时移除本机钥匙。",style=MaterialTheme.typography.bodySmall)
+                } else Button(onClick={loginDialog=true},enabled=enabled && !account.busy,modifier=Modifier.testTag("cloudLogin")) { Text("登录${brand.cloudTitle}") }
+                if(account.busy) LinearProgressIndicator(modifier=Modifier.fillMaxWidth())
+                account.error?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+                account.message?.let { Text(it,style=MaterialTheme.typography.bodyMedium) }
+                account.vehicles.forEach { vehicle ->
+                    HorizontalDivider()
+                    Text(vehicle.name,style=MaterialTheme.typography.titleSmall)
+                    if(vehicle.address.isNotEmpty()) Text(vehicle.address,style=MaterialTheme.typography.bodySmall)
+                    Text(if(vehicle.saved) "钥匙已加密保存在本机" else vehicle.error ?: "尚未取得钥匙",style=MaterialTheme.typography.bodySmall)
+                    if(vehicle.protocols.isNotEmpty()) ChoiceMenu("蓝牙协议",vehicle.selectedProtocol?.name ?: "请选择车辆使用的协议",
+                        vehicle.protocols.map { it.name },enabled && !account.busy) { name ->
+                        onChooseProtocol(brand,vehicle.id,vehicle.protocols.first { it.name == name })
+                    }
+                    if(vehicle.saved) OutlinedButton(onClick={onAssociate(vehicle.address)},enabled=enabled && !account.busy,
+                        modifier=Modifier.testTag("cloudVehicle_${vehicle.address}")) { Text(if(vehicle.address in associated) "选择车辆" else "关联蓝牙车辆") }
+                }
+            }
+        }
+    }
+    if(loginDialog && !account.loggedIn) {
+        CloudLoginDialog(brand,account,enabled,onDismiss={onCancelCaptcha(brand);loginDialog=false},
+            onSendCode={onSendCode(brand,it)},onLogin={phone,code -> onLogin(brand,phone,code)})
+    }
+    account.captcha?.let { challenge ->
+        key(challenge.id) { CloudCaptchaDialog(challenge,account.busy,account.error,
+            onReply={ reply,done -> onCaptchaReply(brand,reply,done) },onDismiss={onCancelCaptcha(brand)}) }
+    }
+}
+
+@Composable
+internal fun CloudLoginDialog(brand: VehicleBrand, account: CloudAccountView, enabled: Boolean,
+    onDismiss: () -> Unit, onSendCode: (String) -> Unit, onLogin: (String,String) -> Unit) {
+    var phone by remember(brand) { mutableStateOf("") }
+    var code by remember(brand) { mutableStateOf("") }
+    var remaining by remember(account.codeSentAt,account.codeRetryAt) { mutableLongStateOf(0) }
+    LaunchedEffect(account.codeSentAt,account.codeRetryAt) {
+        do {
+            val retryAt=if(account.codeRetryAt > 0) account.codeRetryAt else account.codeSentAt+60_000
+            remaining=((retryAt-System.currentTimeMillis()+999)/1000).coerceIn(0,3600)
+            if(remaining > 0) delay(1000)
+        } while(remaining > 0)
+    }
+    val validPhone=runCatching { requireCloudPhone(phone) }.isSuccess
+    val validCode=runCatching { requireCloudCode(code) }.isSuccess
+    AlertDialog(onDismissRequest={if(!account.busy) onDismiss()},title={Text("登录${brand.cloudTitle}")},text={
+        Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            Text("使用该官方应用的账号登录，同步账号下已绑定的车辆。")
+            OutlinedTextField(value=phone,onValueChange={phone=it.trim()},label={Text("手机号码")},singleLine=true,
+                enabled=enabled && !account.busy,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Phone),modifier=Modifier.testTag("cloudPhone"))
+            OutlinedTextField(value=code,onValueChange={code=it.trim()},label={Text("短信验证码")},singleLine=true,
+                enabled=enabled && !account.busy,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.NumberPassword),modifier=Modifier.testTag("cloudCode"))
+            OutlinedButton(onClick={onSendCode(phone)},enabled=enabled && !account.busy && validPhone && remaining == 0L,
+                modifier=Modifier.testTag("cloudSendCode")) { Text(if(remaining > 0) "$remaining 秒后重新获取" else "获取验证码") }
+            account.error?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+            account.message?.let { Text(it) }
+            if(account.busy) LinearProgressIndicator(modifier=Modifier.fillMaxWidth())
+        }
+    },confirmButton={TextButton(onClick={onLogin(phone,code)},enabled=enabled && !account.busy && validPhone && validCode,
+        modifier=Modifier.testTag("cloudSubmit")) { Text("登录并同步车辆") }},dismissButton={TextButton(onClick=onDismiss,enabled=!account.busy) { Text("取消") }})
+}

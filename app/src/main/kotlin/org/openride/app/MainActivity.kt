@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.le.ScanFilter
 import android.companion.AssociationInfo
 import android.companion.AssociationRequest
 import android.companion.BluetoothLeDeviceFilter
@@ -37,6 +38,7 @@ import org.openride.core.VehicleBrand
 @Suppress("DEPRECATION")
 class MainActivity : ComponentActivity() {
     private val repo get() = rideRepository
+    private val cloudAccounts get() = (application as RideApplication).cloudAccounts
     private val bluetooth by lazy { BluetoothVehicles(this) }
     private var pairing by mutableStateOf(false)
     private var busy by mutableStateOf(false)
@@ -63,6 +65,7 @@ class MainActivity : ComponentActivity() {
     private var pendingControl: (() -> Unit)? = null
     private var beforePair = emptySet<String>()
     private var keyImportAddress: String? = null
+    private var requestedCloudAddress: String? = null
     private val keyDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val address = keyImportAddress; keyImportAddress = null
         if(uri != null && address != null) lifecycleScope.launch {
@@ -109,6 +112,7 @@ class MainActivity : ComponentActivity() {
     }
     private val association = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         pairing = false
+        requestedCloudAddress=null
         bluetooth.refresh()
         if (result.resultCode == Activity.RESULT_OK) {
             val found = repo.vehicles.value.firstOrNull { it.address !in beforePair }
@@ -129,6 +133,7 @@ class MainActivity : ComponentActivity() {
             val history by repo.history.collectAsStateWithLifecycle()
             val ready by repo.ready.collectAsStateWithLifecycle()
             val control by vehicleControl.state.collectAsStateWithLifecycle()
+            val accounts by cloudAccounts.state.collectAsStateWithLifecycle()
             LaunchedEffect(settings.selected) { vehicleControl.selected(settings.selected) }
             val systemDark = isSystemInDarkTheme()
             val dark = when (settings.theme) { ThemeMode.SYSTEM -> systemDark; ThemeMode.DARK -> true; ThemeMode.LIGHT -> false }
@@ -144,7 +149,7 @@ class MainActivity : ComponentActivity() {
                     calibrating = calibrating != null, onStartCalibration = repo::startCalibration,
                     onCancelCalibration = repo::cancelCalibration, onFinishCalibration = repo::finishCalibration,
                     events = history, ready = ready, busy = busy || pairing || control.busy, messages = repo.message,
-                    onAdd = ::pair, onSelect = ::select, onRemove = ::remove,
+                    onAdd = { requestedCloudAddress=null; pair() }, onSelect = ::select, onRemove = ::remove,
                     onMonitor = ::setMonitoring, onOpenOfficial = ::openOfficial, onRecoverMonitor = { setMonitoring(true) },
                     onStartDemo = repo::startDemo, onEndDemo = repo::endDemo,
                     onDemoSignal = repo::demoSignal, onDemoAuto = repo::demoAuto,
@@ -152,6 +157,11 @@ class MainActivity : ComponentActivity() {
                     control = control, onVehicleAction = ::runVehicleAction, onFeatureAction = ::runFeatureAction, onImportKey = {
                         keyImportAddress = repo.settings.value.selected
                         keyDocument.launch(arrayOf("application/json","text/plain","application/octet-stream"))
+                    },
+                    cloudContent = {
+                        CloudAccountPanel(accounts,vehicles.map { it.address }.toSet(),!busy && !pairing && !control.busy,
+                            cloudAccounts::sendCode,cloudAccounts::login,cloudAccounts::refresh,cloudAccounts::logout,::associateCloudVehicle,
+                            cloudAccounts::chooseProtocol,cloudAccounts::submitCaptcha,cloudAccounts::cancelCaptcha)
                     },
                 )
             }
@@ -228,7 +238,10 @@ class MainActivity : ComponentActivity() {
         val manager = bluetooth.manager ?: run { repo.notify("此设备不支持蓝牙设备关联"); return }
         beforePair = repo.vehicles.value.map { it.address }.toSet()
         pairing = true
-        val request = AssociationRequest.Builder().setSingleDevice(false).addDeviceFilter(BluetoothLeDeviceFilter.Builder().build()).build()
+        val filter=BluetoothLeDeviceFilter.Builder().apply {
+            requestedCloudAddress?.let { setScanFilter(ScanFilter.Builder().setDeviceAddress(it).build()) }
+        }.build()
+        val request = AssociationRequest.Builder().setSingleDevice(requestedCloudAddress != null).addDeviceFilter(filter).build()
         val callback = object : CompanionDeviceManager.Callback() {
             private fun launch(sender: IntentSender) {
                 runCatching { association.launch(IntentSenderRequest.Builder(sender).build()) }.onFailure { pairing=false; repo.notify("无法打开系统设备选择器") }
@@ -238,16 +251,23 @@ class MainActivity : ComponentActivity() {
             override fun onAssociationCreated(associationInfo: AssociationInfo) {
                 if(Build.VERSION.SDK_INT < 33) return
                 pairing = false
+                requestedCloudAddress=null
                 bluetooth.refresh()
                 val address = associationInfo.deviceMacAddress?.toString()?.uppercase()
                 repo.vehicles.value.firstOrNull { it.address == address }?.let(::select)
             }
-            override fun onFailure(error: CharSequence?) { pairing=false; repo.notify("未完成设备关联") }
+            override fun onFailure(error: CharSequence?) { pairing=false; requestedCloudAddress=null; repo.notify("未完成设备关联") }
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= 33) manager.associate(request, mainExecutor, callback)
             else manager.associate(request, callback, Handler(Looper.getMainLooper()))
-        }.onFailure { pairing=false; repo.notify("无法关联蓝牙设备") }
+        }.onFailure { pairing=false; requestedCloudAddress=null; repo.notify("无法关联蓝牙设备") }
+    }
+    private fun associateCloudVehicle(address: String) {
+        if(busy || pairing || vehicleControl.state.value.busy) return
+        repo.vehicles.value.firstOrNull { it.address.equals(address,true) }?.let { select(it); return }
+        requestedCloudAddress=address
+        pair()
     }
     private fun select(vehicle: AssociatedVehicle) {
         if (busy) return
