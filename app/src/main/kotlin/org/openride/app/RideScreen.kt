@@ -261,17 +261,17 @@ private fun RealVehicleControls(settings:RideSettings,monitor:MonitorSnapshot,bu
                     FilledTonalButton(onClick={onAction(VehicleAction.LOCK)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("锁车")}
                 }
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick={onAction(VehicleAction.FIND)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("鸣笛寻车")}
+                    OutlinedButton(onClick={onAction(VehicleAction.FIND)},enabled=enabled && control.protocol?.supportsFind != false,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("鸣笛寻车")}
                     OutlinedButton(onClick={onAction(VehicleAction.REFRESH)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("读取状态")}
                 }
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick={onAction(VehicleAction.POWER_ON)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("上电")}
-                    OutlinedButton(onClick={onAction(VehicleAction.POWER_OFF)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("下电")}
+                    OutlinedButton(onClick={onAction(VehicleAction.POWER_ON)},enabled=enabled && control.protocol?.supportsPowerControl != false,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("上电")}
+                    OutlinedButton(onClick={onAction(VehicleAction.POWER_OFF)},enabled=enabled && control.protocol?.supportsPowerControl != false,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("下电")}
                 }
                 TextButton(onClick=onOpenOfficial,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){Text(control.protocol?.brand?.let { "打开${it.officialAppName}" } ?: "打开官方应用");Spacer(Modifier.width(8.dp));Icon(Icons.AutoMirrored.Outlined.ArrowForward,null)}
             }
         }
-        InfoPanel(Icons.Outlined.VerifiedUser,"车辆钥匙","钥匙经加密后保存在此手机中。每次控车均重新建立车辆认证会话，完成后断开连接。")
+        InfoPanel(Icons.Outlined.VerifiedUser,"车辆钥匙","车辆钥匙和连接配置经加密后保存在此手机中。每次控车均重新连接车辆，按对应协议完成认证或连接确认，完成后断开连接。")
     }
 }
 

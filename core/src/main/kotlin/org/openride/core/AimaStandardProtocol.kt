@@ -1,6 +1,7 @@
 package org.openride.core
 
 import java.security.MessageDigest
+import java.util.concurrent.TimeoutException
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
@@ -72,6 +73,7 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
     private val timeoutMs: Long = 8000) : ConfigurableVehicleDriver {
     init { require(credentials.protocol in listOf(VehicleProtocol.STANDARD,VehicleProtocol.STANDARD_2_1)) }
     private val codec = AimaStandardCodec()
+    internal val matrixTimeoutMs: Long get() = (timeoutMs*2).coerceIn(1,60000)
     private var sessionKey: ByteArray? = null
     private var ownerKey: ByteArray? = credentials.k1?.let(AimaCrypto::fromHex)
     override val supportsUnlock = true
@@ -91,11 +93,11 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
                 val random = AimaCrypto.random(16)
                 transport.selectChannel(0)
                 transport.discardResponses()
-                transport.write(codec.encode(5,AimaCrypto.sha256(random+checkNotNull(ownerKey))+random))
+                transport.write(codec.encode(5,random+AimaCrypto.sha256(random+checkNotNull(ownerKey))))
                 Thread.sleep(200)
                 val reply = exchange(0,3,byteArrayOf(0),ownerKey)
                 require(reply.data.size >= 16) { "Invalid authentication challenge" }
-                sessionKey = AimaCrypto.sha256(checkNotNull(ownerKey) + reply.data.copyOf(8)).copyOf(16)
+                sessionKey = AimaCrypto.sha256(checkNotNull(ownerKey) + reply.data.copyOf(16)).copyOf(16)
             }
             queryState()
             isAuthorized = true
@@ -105,16 +107,16 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
     private fun enroll() {
         val factory = AimaCrypto.fromHex(checkNotNull(credentials.k0))
         val phoneRandom = AimaCrypto.random(16)
-        val response = exchange(0,1,AimaCrypto.sha256(factory+phoneRandom)+phoneRandom,null)
-        require(response.data.size >= 24) { "Vehicle rejected binding" }
-        val bikeRandom = response.data.copyOf(8)
-        val proof = response.data.copyOfRange(8,24)
-        require(MessageDigest.isEqual(AimaCrypto.sha256(bikeRandom+factory).copyOf(16),proof)) { "Vehicle rejected the factory key" }
+        val response = exchange(0,1,phoneRandom+AimaCrypto.sha256(phoneRandom+factory),null)
+        require(response.data.size >= 48) { "Vehicle rejected binding" }
+        val bikeRandom = response.data.copyOf(16)
+        val proof = response.data.copyOfRange(16,48)
+        require(MessageDigest.isEqual(AimaCrypto.sha256(bikeRandom+factory),proof)) { "Vehicle rejected the factory key" }
         val establishedKey = AimaCrypto.sha256(phoneRandom+bikeRandom+factory).copyOf(16)
         val confirmed = exchange(0,2,byteArrayOf(0),establishedKey)
         require(confirmed.data.size >= 16) { "Vehicle did not confirm binding" }
         ownerKey = establishedKey
-        sessionKey = AimaCrypto.sha256(checkNotNull(ownerKey)+confirmed.data.copyOf(8)).copyOf(16)
+        sessionKey = AimaCrypto.sha256(checkNotNull(ownerKey)+confirmed.data.copyOf(16)).copyOf(16)
         onKeyEstablished(VehicleCredentials(credentials.protocol,k0=credentials.k0,k1=AimaCrypto.hex(checkNotNull(ownerKey))))
     }
 
@@ -134,11 +136,25 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
     @Synchronized override fun find() = control(4,1)
 
     @Synchronized override fun setFeature(feature: VehicleFeature, value: Int): FeatureValue {
-        val payload = feature.standardPayload(value)
+        var payload = feature.standardPayload(value)
         check(isAuthorized) { "Vehicle authentication is required" }
+        if(feature == VehicleFeature.BATTERY_CAPACITY) {
+            val current=exchange(2,50,byteArrayOf(),checkNotNull(sessionKey)).data
+            require(current.size >= 2 && current.u8(0) != 255) { "Unable to read the battery voltage setting" }
+            payload=bytes(current.u8(0),value)
+        }
         val reply = exchange(1,feature.standardCommand,payload,checkNotNull(sessionKey)).data
         require(reply.isNotEmpty()) { "Empty vehicle setting reply" }
         if(reply.u8(0) != 0) throw VehicleCommandRejected(reply.u8(0))
+        if(feature == VehicleFeature.BATTERY_CAPACITY) {
+            val deadline=System.nanoTime()+timeoutMs*1_000_000
+            do {
+                val confirmed=readFeature(feature)
+                if(confirmed.value == value) return confirmed
+                Thread.sleep(250)
+            } while(System.nanoTime() < deadline)
+            error("Vehicle did not confirm the battery capacity")
+        }
         return FeatureValue(value,readBack=false)
     }
 
@@ -150,6 +166,9 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
         val value = if(feature == VehicleFeature.AUTO_POWER_OFF) {
             require(data.size >= 2) { "Incomplete vehicle timer reply" }
             data.u8(0) or (data.u8(1) shl 8)
+        } else if(feature == VehicleFeature.BATTERY_CAPACITY) {
+            require(data.size >= 2) { "Incomplete battery capacity reply" }
+            data.u8(1)
         } else data.u8(0)
         require(value in feature.values) { "Unknown vehicle setting value" }
         return FeatureValue(value,readBack=true)
@@ -168,24 +187,158 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
     }
 
     /** Common control and query commands retain the opcodes defined by their characteristic. */
-    @Synchronized fun execute(channel: Int, command: Int, data: ByteArray): StandardReply {
+    @Synchronized fun execute(channel: Int, command: Int, data: ByteArray, responseTimeoutMs: Long = timeoutMs,
+        cancelled: () -> Boolean = { false }): StandardReply {
         check(isAuthorized)
         require(channel in 1..2 && command in 1..127)
-        return exchange(channel,command,data,checkNotNull(sessionKey))
+        require(responseTimeoutMs in 1..60000)
+        return exchange(channel,command,data,checkNotNull(sessionKey),responseTimeoutMs,cancelled)
     }
 
-    private fun exchange(channel: Int, command: Int, data: ByteArray, key: ByteArray?): StandardReply {
+    @Synchronized internal fun queryMatching(command: Int, data: ByteArray, accepts: (ByteArray) -> Boolean): StandardReply {
+        check(isAuthorized)
+        return exchange(2,command,data,checkNotNull(sessionKey),accepts=accepts)
+    }
+
+    @Synchronized fun learnNfc(slot: Int, cancelled: () -> Boolean = { false }): NfcLearningResult {
+        check(isAuthorized) { "Vehicle authentication is required" }
+        require(slot in 1..3)
+        val key = checkNotNull(sessionKey)
+        transport.selectChannel(1)
+        transport.discardResponses()
+        val frames = StandardFrames()
+        transport.write(codec.encode(36,byteArrayOf(slot.toByte()),key))
+        val deadline = System.nanoTime()+20_000_000_000L
+        var stopping = false
+        while(true) {
+            if(cancelled() && !stopping) {
+                transport.write(codec.encode(38,byteArrayOf(),key))
+                stopping = true
+            }
+            val remaining = (deadline-System.nanoTime())/1_000_000
+            if(remaining <= 0) {
+                val reply = exchange(1,38,byteArrayOf(),key).data
+                require(reply.isNotEmpty() && reply.u8(0) == 0) { "Unable to stop NFC learning" }
+                return if(stopping) NfcLearningResult.CANCELLED else NfcLearningResult.TIMEOUT
+            }
+            val fragment = try { transport.read(minOf(remaining,250)) } catch(_: TimeoutException) { continue }
+            for(frame in frames.append(fragment)) {
+                val response = codec.decode(frame,key)
+                if(response.command == 0xA6 && stopping) {
+                    require(response.data.isNotEmpty()) { "Empty NFC cancellation reply" }
+                    if(response.data.u8(0) != 0) throw VehicleCommandRejected(response.data.u8(0))
+                    return NfcLearningResult.CANCELLED
+                }
+                if(response.command == 0xA4) {
+                    val result = AimaSettingsCodec.nfcLearning(response.data)
+                    if(result != NfcLearningResult.LOADING) return result
+                }
+            }
+        }
+    }
+
+    @Synchronized fun uploadAudio(clip: AimaAudioClip, cancelled: () -> Boolean = { false }, progress: (Int) -> Unit = {}) {
+        check(isAuthorized) { "Vehicle authentication is required" }
+        transport.selectChannel(3)
+        transport.discardResponses()
+        val frames=StandardFrames()
+        val pending=ArrayDeque<StandardReply>()
+        fun checkCancelled() { if(cancelled()) throw AimaAudioCancelled() }
+        fun receive(wait: Long): StandardReply? {
+            checkCancelled()
+            if(pending.isNotEmpty()) return pending.removeFirst()
+            val fragment=try { transport.read(wait) } catch(_: TimeoutException) { return null }
+            frames.append(fragment).forEach { pending.addLast(codec.decode(it,requireEncryption=false)) }
+            return pending.removeFirstOrNull()
+        }
+        fun send(command: Int, payload: ByteArray) { checkCancelled(); transport.write(codec.encode(command,payload)) }
+        fun waitFor(command: Int): StandardReply {
+            val deadline=System.nanoTime()+timeoutMs*1_000_000
+            while(true) {
+                val remaining=(deadline-System.nanoTime())/1_000_000
+                check(remaining > 0) { "Audio transfer reply timed out" }
+                val reply=receive(minOf(remaining,250)) ?: continue
+                if(reply.command == command) return reply
+            }
+        }
+        send(0xDA,clip.targetInfo())
+        val ready=waitFor(0xDA).data
+        require(ready.isNotEmpty()) { "Empty audio transfer readiness reply" }
+        if(ready.u8(0) != 1) throw VehicleCommandRejected(ready.u8(0))
+        var index=0
+        var retries=0
+        progress(0)
+        while(true) {
+            while(index < clip.packetCount) {
+                send(0xDB,clip.packet(index))
+                index++
+                progress(index*99/clip.packetCount)
+                while(true) {
+                    val reply=receive(1) ?: break
+                    if(reply.command == 0xDB) {
+                        require(reply.data.size >= 5) { "Incomplete audio packet retry reply" }
+                        val requested=reply.data.le32At(0)
+                        require(requested in 0 until index) { "Invalid audio packet retry index" }
+                        check(++retries < 5) { "Audio packet retry limit reached" }
+                        index=requested
+                        break
+                    }
+                }
+            }
+            send(0xDC,bytes(1))
+            val deadline=System.nanoTime()+timeoutMs*1_000_000
+            var retry=false
+            while(true) {
+                val remaining=(deadline-System.nanoTime())/1_000_000
+                check(remaining > 0) { "Audio completion reply timed out" }
+                val reply=receive(minOf(remaining,250)) ?: continue
+                if(reply.command == 0xDB) {
+                    require(reply.data.size >= 5) { "Incomplete audio packet retry reply" }
+                    val requested=reply.data.le32At(0)
+                    require(requested in 0 until clip.packetCount)
+                    check(++retries < 5) { "Audio packet retry limit reached" }
+                    index=requested
+                    retry=true
+                    break
+                }
+                if(reply.command == 0xDC) {
+                    require(reply.data.isNotEmpty()) { "Empty audio completion reply" }
+                    if(reply.data.u8(0) == 0x22) throw VehicleCommandRejected(0x22)
+                    if(clip.installConfirmation) {
+                        send(0xFD,bytes(0))
+                        val installDeadline=System.nanoTime()+60_000_000_000L
+                        while(true) {
+                            check(System.nanoTime() < installDeadline) { "Audio module installation timed out" }
+                            val status=receive(250) ?: continue
+                            if(status.command != 0xFD) continue
+                            require(status.data.isNotEmpty() && status.data.u8(0) in 0..100) { "Invalid audio module installation reply" }
+                            if(status.data.u8(0) == 100) break
+                        }
+                    }
+                    progress(100)
+                    return
+                }
+            }
+            check(retry)
+        }
+    }
+
+    private fun exchange(channel: Int, command: Int, data: ByteArray, key: ByteArray?, responseTimeoutMs: Long = timeoutMs,
+        cancelled: () -> Boolean = { false }, accepts: (ByteArray) -> Boolean = { true }): StandardReply {
+        if(cancelled()) throw AimaPatternCancelled()
         transport.selectChannel(channel)
         transport.discardResponses()
         val frames = StandardFrames()
         transport.write(codec.encode(command,data,key))
-        val deadline = System.nanoTime()+timeoutMs*1_000_000
+        val deadline = System.nanoTime()+responseTimeoutMs*1_000_000
         while(true) {
+            if(cancelled()) throw AimaPatternCancelled()
             val remaining = (deadline-System.nanoTime())/1_000_000
-            check(remaining > 0) { "Vehicle reply timed out" }
-            for(frame in frames.append(transport.read(remaining))) {
+            if(remaining <= 0) throw TimeoutException("Vehicle reply timed out")
+            val fragment=try { transport.read(minOf(remaining,250)) } catch(_: TimeoutException) { continue }
+            for(frame in frames.append(fragment)) {
                 val response = codec.decode(frame,key)
-                if(response.command == (command or 0x80)) return response
+                if(response.command == (command or 0x80) && accepts(response.data)) return response
             }
         }
     }
@@ -197,8 +350,10 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
 }
 
 fun vehicleDriver(credentials: VehicleCredentials, transport: VehicleTransport, allowEnrollment: Boolean = false,
-    onKeyEstablished: (VehicleCredentials) -> Unit = {}): AuthenticatedVehicleDriver = when(credentials.protocol) {
+    onKeyEstablished: (VehicleCredentials) -> Unit = {}, vehicleAddress: String? = null): AuthenticatedVehicleDriver = when(credentials.protocol) {
     AimaProtocol.STANDARD, AimaProtocol.STANDARD_2_1 -> AimaStandardVehicleDriver(credentials,transport,allowEnrollment,onKeyEstablished)
     VehicleProtocol.YADEA_TTP -> YadeaTtpVehicleDriver(credentials,transport)
+    VehicleProtocol.YADEA_CLASSIC -> YadeaClassicVehicleDriver(credentials,transport,requireNotNull(vehicleAddress) { "Vehicle address is required" })
+    VehicleProtocol.YADEA_SCOOTER,VehicleProtocol.YADEA_SCOOTER_TTP -> YadeaScooterVehicleDriver(credentials,transport)
     else -> AimaVehicleDriver(credentials,transport)
 }

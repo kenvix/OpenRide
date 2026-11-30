@@ -190,6 +190,54 @@ class VehicleKeyStoreTest {
     }
 
     @Test
+    fun yadeaClassicAndCrcScooterImportWithOnlyVehicleAddress() {
+        listOf(VehicleProtocol.YADEA_CLASSIC, VehicleProtocol.YADEA_SCOOTER).forEach { protocol ->
+            val address = newTestAddress()
+            val json = JSONObject()
+                .put("protocol", protocol.name)
+                .put("bluetoothMac", address)
+
+            store.import(address, json.toString())
+
+            val credentials = requireNotNull(store.read(address))
+            assertEquals(protocol, credentials.protocol)
+            assertEquals("", credentials.userId)
+            assertEquals("", credentials.bluetoothKey)
+        }
+    }
+
+    @Test
+    fun yadeaScooterTtpRequiresA16ByteOwnerToken() {
+        val validAddress = newTestAddress()
+        val ownerToken = "0123456789ABCDEF0123456789ABCDEF"
+        store.import(
+            validAddress,
+            JSONObject()
+                .put("protocol", VehicleProtocol.YADEA_SCOOTER_TTP.name)
+                .put("bluetoothMac", validAddress)
+                .put("ownerToken", ownerToken)
+                .toString(),
+        )
+
+        val credentials = requireNotNull(store.read(validAddress))
+        assertEquals(VehicleProtocol.YADEA_SCOOTER_TTP, credentials.protocol)
+        assertEquals(ownerToken, credentials.bluetoothKey)
+
+        val invalidAddress = newTestAddress()
+        assertThrows(IllegalArgumentException::class.java) {
+            store.import(
+                invalidAddress,
+                JSONObject()
+                    .put("protocol", VehicleProtocol.YADEA_SCOOTER_TTP.name)
+                    .put("bluetoothMac", invalidAddress)
+                    .put("ownerToken", "0123456789ABCDEF0123456789ABCD")
+                    .toString(),
+            )
+        }
+        assertFalse(store.has(invalidAddress))
+    }
+
+    @Test
     fun invalidYadeaTokenOrBindingTypeDoesNotReplaceStoredKey() {
         val address = newTestAddress()
         val originalToken = "0123456789ABCDEF0123456789ABCDEF"

@@ -57,6 +57,9 @@ internal class VehicleKeyStore(context: Context) {
             "STANDARD" -> AimaProtocol.STANDARD
             "STANDARD_2_1" -> AimaProtocol.STANDARD_2_1
             "YADEA_TTP" -> VehicleProtocol.YADEA_TTP
+            "YADEA_CLASSIC" -> VehicleProtocol.YADEA_CLASSIC
+            "YADEA_SCOOTER" -> VehicleProtocol.YADEA_SCOOTER
+            "YADEA_SCOOTER_TTP" -> VehicleProtocol.YADEA_SCOOTER_TTP
             else -> error("无法识别车辆协议类型")
         }
         val user = value.optString("userId",value.optString("uuid")).replace("-","")

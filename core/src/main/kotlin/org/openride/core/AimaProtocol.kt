@@ -14,7 +14,9 @@ typealias AimaProtocol = VehicleProtocol
 class VehicleCredentials(val protocol: VehicleProtocol, val userId: String = "", val bluetoothKey: String = "",
     val k0: String? = null, val k1: String? = null, val bindingType: Int = 1) {
     init {
-        if(protocol == VehicleProtocol.YADEA_TTP) {
+        if(protocol in listOf(VehicleProtocol.YADEA_CLASSIC,VehicleProtocol.YADEA_SCOOTER)) {
+            require(userId.isEmpty() && bluetoothKey.isEmpty() && k0 == null && k1 == null) { "This protocol uses the associated vehicle address" }
+        } else if(protocol in listOf(VehicleProtocol.YADEA_TTP,VehicleProtocol.YADEA_SCOOTER_TTP)) {
             require(AimaCrypto.fromHex(bluetoothKey).size == 16) { "A Yadea owner token must contain 16 bytes" }
             require(bindingType in 0..7) { "Invalid Yadea binding type" }
         } else if(protocol == AimaProtocol.STANDARD || protocol == AimaProtocol.STANDARD_2_1) {

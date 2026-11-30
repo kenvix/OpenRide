@@ -15,6 +15,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.openride.core.VehicleProtocol
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
@@ -83,8 +84,24 @@ class RealVehicleControlsTest {
         compose.runOnIdle { assertEquals(false, settings.value.automaticUnlock) }
     }
 
+    @Test
+    fun yadeaScooterDisablesFindAndPowerButtons() {
+        setVehicleScreen(
+            hasKey = true,
+            protocol = VehicleProtocol.YADEA_SCOOTER,
+        )
+
+        listOf("鸣笛寻车", "上电", "下电").forEach { label ->
+            compose.onNodeWithText(label).performScrollTo().assertIsNotEnabled()
+        }
+        listOf("解锁", "锁车", "读取状态").forEach { label ->
+            compose.onNodeWithText(label).performScrollTo().assertIsEnabled()
+        }
+    }
+
     private fun setVehicleScreen(
         hasKey: Boolean,
+        protocol: VehicleProtocol? = null,
         onVehicleAction: (VehicleAction) -> Unit = {},
         onImportKey: () -> Unit = {},
     ) {
@@ -94,7 +111,7 @@ class RealVehicleControlsTest {
                 RideScreen(
                     settings = settings,
                     vehicles = listOf(AssociatedVehicle(testAddress, "测试车辆")),
-                    control = ControlSnapshot(address = testAddress, hasKey = hasKey),
+                    control = ControlSnapshot(address = testAddress, hasKey = hasKey, protocol = protocol),
                     onVehicleAction = onVehicleAction,
                     onImportKey = onImportKey,
                 )

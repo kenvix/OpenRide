@@ -137,6 +137,14 @@ class YadeaTtpVehicleDriver(private val credentials: VehicleCredentials, private
     }
     override fun readFeature(feature: VehicleFeature): FeatureValue = throw UnsupportedOperationException("This Yadea feature has no individual query")
 
+    @Synchronized internal fun sendSetting(action: YadeaSettingAction) {
+        check(isAuthorized) { "Vehicle authentication is required" }
+        val frame = YadeaSettingsCodec.frame(action,credentials.bindingType)
+        transport.selectChannel(1)
+        transport.discardResponses()
+        transport.write(frame)
+    }
+
     @Synchronized override fun close() {
         isAuthorized = false; isLocked = null; isPowered = null
         transport.close()

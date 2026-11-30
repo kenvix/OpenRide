@@ -38,14 +38,24 @@ enum class VehicleFeature(
     HEAD_BACK(FeatureGroup.RIDING, 32, true),
     ELECTRONIC_PARKING(FeatureGroup.RIDING, 31, true),
     BLUETOOTH_AUDIO(FeatureGroup.CONVENIENCE, 48),
-    LOUDSPEAKER(FeatureGroup.CONVENIENCE, 71);
+    LOUDSPEAKER(FeatureGroup.CONVENIENCE, 71),
+    BATTERY_CAPACITY(FeatureGroup.CONVENIENCE, 50, queryCommand = 50, values = 11..49),
+    SCOOTER_GEAR(FeatureGroup.RIDING, 0, values = 1..3),
+    SCOOTER_DISTANCE_UNIT(FeatureGroup.CONVENIENCE, 0),
+    SCOOTER_HEADLIGHT(FeatureGroup.LIGHTS, 0),
+    CRUISE_CONTROL(FeatureGroup.RIDING, 0),
+    FACTORY_RESET(FeatureGroup.CONVENIENCE, 0, momentary = true);
 
     fun supports(protocol: AimaProtocol): Boolean = when {
         protocol == VehicleProtocol.YADEA_TTP -> this == SEAT_LOCK
+        protocol == VehicleProtocol.YADEA_CLASSIC -> this == SEAT_LOCK
+        protocol in listOf(VehicleProtocol.YADEA_SCOOTER,VehicleProtocol.YADEA_SCOOTER_TTP) -> this in listOf(
+            SCOOTER_GEAR,SCOOTER_DISTANCE_UNIT,SCOOTER_HEADLIGHT,ENERGY_RECOVERY,CRUISE_CONTROL,TRACTION_CONTROL) ||
+            (this == FACTORY_RESET && protocol == VehicleProtocol.YADEA_SCOOTER)
         this == BOOT_LOCK -> protocol in listOf(AimaProtocol.V1,AimaProtocol.V2,AimaProtocol.V3_BIND)
         this == NATIVE_SENSING -> protocol in listOf(AimaProtocol.V2,AimaProtocol.V3_BIND)
         this == AUTO_POWER_OFF -> protocol != AimaProtocol.V1
-        protocol in listOf(AimaProtocol.STANDARD,AimaProtocol.STANDARD_2_1) -> true
+        protocol in listOf(AimaProtocol.STANDARD,AimaProtocol.STANDARD_2_1) -> standardCommand > 0
         else -> this == SEAT_LOCK
     }
 
@@ -56,10 +66,12 @@ enum class VehicleFeature(
         return if(trailingZero) byteArrayOf(value.toByte(), 0) else byteArrayOf(value.toByte())
     }
 
-    val requiresPower: Boolean get() = trailingZero && this != PARKING_POWER_OFF
+    val requiresPower: Boolean get() = (trailingZero && this != PARKING_POWER_OFF) || this == BATTERY_CAPACITY
     val choices: List<Int> get() = if(this == AUTO_POWER_OFF) listOf(0,180,300,600) else values.toList()
-    fun canRead(protocol: AimaProtocol): Boolean = queryCommand != null &&
-        protocol in listOf(AimaProtocol.STANDARD,AimaProtocol.STANDARD_2_1)
+    fun choices(protocol: VehicleProtocol): List<Int> = if(this == ENERGY_RECOVERY && protocol.brand == VehicleBrand.YADEA) listOf(1,2,3) else choices
+    fun canRead(protocol: AimaProtocol): Boolean = if(protocol in listOf(VehicleProtocol.YADEA_SCOOTER,VehicleProtocol.YADEA_SCOOTER_TTP))
+        this in listOf(SCOOTER_GEAR,SCOOTER_DISTANCE_UNIT,SCOOTER_HEADLIGHT,ENERGY_RECOVERY,CRUISE_CONTROL)
+        else queryCommand != null && protocol in listOf(AimaProtocol.STANDARD,AimaProtocol.STANDARD_2_1)
 }
 
 data class FeatureValue(val value: Int, val readBack: Boolean)

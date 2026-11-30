@@ -39,12 +39,21 @@ internal val VehicleFeature.title: String get() = when(this) {
     VehicleFeature.ELECTRONIC_PARKING -> "电子驻车"
     VehicleFeature.BLUETOOTH_AUDIO -> "车载蓝牙"
     VehicleFeature.LOUDSPEAKER -> "扬声器"
+    VehicleFeature.BATTERY_CAPACITY -> "电池容量校准"
+    VehicleFeature.SCOOTER_GEAR -> "挡位"
+    VehicleFeature.SCOOTER_DISTANCE_UNIT -> "距离单位"
+    VehicleFeature.SCOOTER_HEADLIGHT -> "大灯"
+    VehicleFeature.CRUISE_CONTROL -> "定速巡航"
+    VehicleFeature.FACTORY_RESET -> "恢复出厂设置"
 }
 
 private fun VehicleFeature.valueTitle(value: Int): String = when(this) {
     VehicleFeature.ALARM_SENSITIVITY -> "${value+1}级"
     VehicleFeature.ENERGY_RECOVERY -> when(value) { 0 -> "关闭"; 1 -> "弱"; 2 -> "中"; else -> "强" }
     VehicleFeature.AUTO_POWER_OFF -> when { value == 0 -> "关闭"; value%60 == 0 -> "${value/60}分钟"; else -> "${value}秒" }
+    VehicleFeature.SCOOTER_GEAR -> "${value}挡"
+    VehicleFeature.SCOOTER_DISTANCE_UNIT -> if(value == 1) "英里" else "公里"
+    VehicleFeature.BATTERY_CAPACITY -> "$value Ah"
     else -> if(value == 1) "开启" else "关闭"
 }
 
@@ -80,7 +89,7 @@ internal fun VehicleFeaturePanel(control: ControlSnapshot, busy: Boolean, onActi
                                 feature.momentary && confirmed == null -> "等待操作"
                                 confirmed == null -> "未读取"
                                 feature.momentary -> if(protocol.brand == VehicleBrand.YADEA) "已发送指令" else "车辆已确认指令"
-                                else -> "${feature.valueTitle(confirmed.value)} · ${if(confirmed.readBack) "车辆返回" else "车辆已确认设置"}"
+                                else -> "${feature.valueTitle(confirmed.value)} · ${if(confirmed.readBack) "车辆返回" else if(protocol.brand == VehicleBrand.YADEA) "已发送指令" else "车辆已确认设置"}"
                             }
                             ListItem(headlineContent={Text(feature.title)}, supportingContent={Text(status)},
                                 trailingContent={TextButton(onClick={editing=feature},enabled=enabled,
@@ -88,31 +97,37 @@ internal fun VehicleFeaturePanel(control: ControlSnapshot, busy: Boolean, onActi
                         }
                     }
                 }
+                if(protocol in listOf(VehicleProtocol.STANDARD,VehicleProtocol.STANDARD_2_1)) AimaAdvancedPanel(control,enabled,onAction)
+                if(protocol in listOf(VehicleProtocol.YADEA_TTP,VehicleProtocol.YADEA_CLASSIC)) YadeaAdvancedPanel(control,enabled,onAction)
             }
         }
     }
     editing?.let { feature ->
         AlertDialog(onDismissRequest={editing=null},title={Text(feature.title)},text={
             Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) {
-                Text(if(feature.momentary) "连接车辆并打开${feature.title}。" else "连接车辆后发送设置，车辆确认后更新显示。")
+                Text(when {
+                    feature == VehicleFeature.FACTORY_RESET -> "恢复车辆的出厂设置。车辆中保存的个性化设置会被清除。"
+                    feature.momentary -> "连接车辆并打开${feature.title}。"
+                    else -> "连接车辆后发送设置，车辆确认后更新显示。"
+                })
                 if(!feature.momentary) {
                     if(feature.values != 0..1) {
-                        feature.choices.forEach { value ->
+                        (protocol?.let(feature::choices) ?: feature.choices).forEach { value ->
                             OutlinedButton(onClick={editing=null;onAction(FeatureRequest(feature,value))},enabled=enabled,
                                 modifier=Modifier.fillMaxWidth()){Text(feature.valueTitle(value))}
                         }
                     } else {
                         Button(onClick={editing=null;onAction(FeatureRequest(feature,1))},enabled=enabled,
-                            modifier=Modifier.fillMaxWidth().testTag("featureEnable")){Text("开启")}
+                                    modifier=Modifier.fillMaxWidth().testTag("featureEnable")){Text(if(feature == VehicleFeature.SCOOTER_DISTANCE_UNIT) "英里" else "开启")}
                         OutlinedButton(onClick={editing=null;onAction(FeatureRequest(feature,0))},enabled=enabled,
-                            modifier=Modifier.fillMaxWidth().testTag("featureDisable")){Text("关闭")}
+                            modifier=Modifier.fillMaxWidth().testTag("featureDisable")){Text(if(feature == VehicleFeature.SCOOTER_DISTANCE_UNIT) "公里" else "关闭")}
                     }
                     if(protocol != null && feature.canRead(protocol)) OutlinedButton(onClick={editing=null;onAction(FeatureRequest(feature))},enabled=enabled,
                         modifier=Modifier.fillMaxWidth().testTag("featureRead")){Text("读取车辆设置")}
                 }
             }
         },confirmButton={
-            if(feature.momentary) TextButton(onClick={editing=null;onAction(FeatureRequest(feature,1))},enabled=enabled){Text("打开${feature.title}")}
+            if(feature.momentary) TextButton(onClick={editing=null;onAction(FeatureRequest(feature,1))},enabled=enabled){Text(if(feature == VehicleFeature.FACTORY_RESET) "恢复出厂设置" else "打开${feature.title}")}
         },dismissButton={TextButton(onClick={editing=null}){Text("取消")}})
     }
 }

@@ -196,6 +196,18 @@ class MainActivity : ComponentActivity() {
         queueControl { vehicleControl.action(action) }
     }
     private fun runFeatureAction(request: FeatureRequest) {
+        if(request.advanced == org.openride.core.AimaSettingAction.StopPattern && vehicleControl.state.value.uploadingPattern) {
+            vehicleControl.feature(request)
+            return
+        }
+        if(request.advanced == org.openride.core.AimaSettingAction.StopAudio && vehicleControl.state.value.uploadingAudio) {
+            vehicleControl.feature(request)
+            return
+        }
+        if(request.advanced == org.openride.core.AimaSettingAction.StopNfc && vehicleControl.state.value.learningNfc) {
+            vehicleControl.feature(request)
+            return
+        }
         queueControl { vehicleControl.feature(request) }
     }
     private fun queueControl(operation: () -> Unit) {

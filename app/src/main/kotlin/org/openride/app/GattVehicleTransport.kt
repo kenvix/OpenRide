@@ -10,6 +10,7 @@ import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
@@ -21,7 +22,7 @@ internal class GattVehicleTransport(private val context: Context, private val ad
     private val channels = mutableMapOf<Int,BluetoothGattCharacteristic>()
     private val writers = mutableMapOf<Int,BluetoothGattCharacteristic>()
     private val standard get() = protocol == VehicleProtocol.STANDARD || protocol == VehicleProtocol.STANDARD_2_1
-    private val yadea get() = protocol == VehicleProtocol.YADEA_TTP
+    private val yadea get() = protocol.brand == org.openride.core.VehicleBrand.YADEA
     private enum class Operation { CONNECT, SERVICES, MTU, DESCRIPTOR, WRITE, READ }
     @Volatile private var pendingValue: Pair<UUID,CompletableFuture<ByteArray>>? = null
     @Volatile private var operation: Pair<Operation,CompletableFuture<Int>>? = null
@@ -94,14 +95,21 @@ internal class GattVehicleTransport(private val context: Context, private val ad
             if(yadea) {
                 fun characteristic(service: String, value: String): BluetoothGattCharacteristic {
                     val selected = connected.services.singleOrNull { it.uuid == UUID.fromString(service) }
-                    return selected?.getCharacteristic(UUID.fromString(value)) ?: error("未找到雅迪 TTP 蓝牙特征")
+                    return selected?.getCharacteristic(UUID.fromString(value)) ?: error("未找到匹配的雅迪蓝牙特征")
                 }
-                val authService = "e7810b92-73ae-499d-8c15-faa9aef0c3f2"
-                val controlService = "e7810bd2-73ae-499d-8c15-faa9aef0c3f2"
-                channels[0] = characteristic(authService,"bef8e7e1-9c21-4c9e-b632-bd58c1009f9f")
-                writers[0] = characteristic(authService,"bef8e7e0-9c21-4c9e-b632-bd58c1009f9f")
-                channels[1] = characteristic(controlService,"bef8e820-9c21-4c9e-b632-bd58c1009f9f")
-                writers[1] = characteristic(controlService,"bef8e821-9c21-4c9e-b632-bd58c1009f9f")
+                if(protocol == VehicleProtocol.YADEA_SCOOTER) {
+                    val service = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+                    channels[0] = characteristic(service,"6e400003-b5a3-f393-e0a9-e50e24dcca9e")
+                    writers[0] = characteristic(service,"6e400002-b5a3-f393-e0a9-e50e24dcca9e")
+                } else {
+                    val authService = "e7810b92-73ae-499d-8c15-faa9aef0c3f2"
+                    val classic = protocol == VehicleProtocol.YADEA_CLASSIC
+                    val controlService = if(classic) "e7810b82-73ae-499d-8c15-faa9aef0c3f2" else "e7810bd2-73ae-499d-8c15-faa9aef0c3f2"
+                    channels[0] = characteristic(authService,"bef8e7e1-9c21-4c9e-b632-bd58c1009f9f")
+                    writers[0] = characteristic(authService,"bef8e7e0-9c21-4c9e-b632-bd58c1009f9f")
+                    channels[1] = characteristic(controlService,if(classic) "bef8e7db-9c21-4c9e-b632-bd58c1009f9f" else "bef8e820-9c21-4c9e-b632-bd58c1009f9f")
+                    writers[1] = characteristic(controlService,if(classic) "bef8e7da-9c21-4c9e-b632-bd58c1009f9f" else "bef8e821-9c21-4c9e-b632-bd58c1009f9f")
+                }
                 subscriptions = channels.values.toList()
                 selectChannel(0)
             } else if(standard) {
@@ -110,6 +118,9 @@ internal class GattVehicleTransport(private val context: Context, private val ad
                 }
                 check(services.size == 1) { "未找到兼容的车辆服务，请检查车辆协议类型" }
                 (0..2).forEach { channel -> channels[channel] = checkNotNull(services.single().getCharacteristic(standardUuid(channel))) }
+                val audioWrite = connected.services.flatMap { it.characteristics }.singleOrNull { it.uuid == UUID.fromString("00007001-0000-1000-8000-00805f9b34fb") }
+                val audioRead = connected.services.flatMap { it.characteristics }.singleOrNull { it.uuid == UUID.fromString("00007002-0000-1000-8000-00805f9b34fb") }
+                if(audioWrite != null && audioRead != null) { channels[3]=audioRead; writers[3]=audioWrite }
                 subscriptions = channels.values.toList()
                 selectChannel(0)
             } else {
@@ -151,7 +162,7 @@ internal class GattVehicleTransport(private val context: Context, private val ad
     }
 
     override fun read(timeoutMs: Long): ByteArray =
-        (indications.poll(timeoutMs,TimeUnit.MILLISECONDS) ?: error("车辆应答超时")).getOrThrow()
+        (indications.poll(timeoutMs,TimeUnit.MILLISECONDS) ?: throw TimeoutException("车辆应答超时")).getOrThrow()
 
     override fun readValue(): ByteArray {
         val connected = checkNotNull(gatt)
@@ -167,7 +178,7 @@ internal class GattVehicleTransport(private val context: Context, private val ad
 
     private fun standardUuid(channel: Int) = UUID.fromString("0000780$channel-0000-1000-8000-00805f9b34fb")
     override fun selectChannel(channel: Int) {
-        require((standard && channel in 0..2) || (yadea && channel in 0..1))
+        require((standard || yadea) && channels.containsKey(channel))
         reader = checkNotNull(channels[channel]); writer = writers[channel] ?: reader
     }
     override fun discardResponses() { indications.clear() }

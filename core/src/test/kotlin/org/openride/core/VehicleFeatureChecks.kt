@@ -28,6 +28,11 @@ private class FeatureFakeTransport(
     initialQueryValues: Map<Int, Int> = emptyMap(),
     private val readLimit: Int = 5,
     private val truncatedAutoPowerOffReply: Boolean = false,
+    private val batteryVoltage: Int = 72,
+    initialBatteryAh: Int = 20,
+    private val applyBatteryChanges: Boolean = true,
+    private val reportedBatteryAh: Int? = null,
+    private val reportedBatteryVoltage: Int? = null,
 ) : VehicleTransport {
     private val ownerKey = ownerKey.copyOf()
     private val authChallenge = featureHex("101112131415161718191A1B1C1D1E1F")
@@ -36,6 +41,7 @@ private class FeatureFakeTransport(
     private var connected = false
     private var channel = 0
     private var pending = byteArrayOf()
+    private var batteryAh = initialBatteryAh
     val queryValues = initialQueryValues.toMutableMap()
     val observed = mutableListOf<FeatureObservedMessage>()
     val wirePackets = mutableListOf<ByteArray>()
@@ -76,13 +82,13 @@ private class FeatureFakeTransport(
         when {
             channel == 0 && request.command == 5 -> {
                 check(!encrypted && request.data.size == 48)
-                val random = request.data.copyOfRange(32, 48)
-                featureAssertBytes(featureOracleSha256(random + ownerKey), request.data.copyOfRange(0, 32))
+                val random = request.data.copyOfRange(0, 16)
+                featureAssertBytes(featureOracleSha256(random + ownerKey), request.data.copyOfRange(16, 48))
                 resetSeen = true
             }
             channel == 0 && request.command == 3 -> {
                 check(encrypted && resetSeen && request.data.contentEquals(byteArrayOf(0)))
-                sessionKey = featureOracleSha256(ownerKey + authChallenge.copyOfRange(0, 8)).copyOf(16)
+                sessionKey = featureOracleSha256(ownerKey + authChallenge.copyOf(16)).copyOf(16)
                 respond(request.command or 0x80, authChallenge, ownerKey)
             }
             channel == 2 && request.command == 8 -> {
@@ -95,15 +101,27 @@ private class FeatureFakeTransport(
             }
             channel == 1 -> {
                 check(encrypted)
+                if (request.command == VehicleFeature.BATTERY_CAPACITY.standardCommand &&
+                    featureReplyStatus == 0 && applyBatteryChanges
+                ) {
+                    check(request.data.size == 2)
+                    batteryAh = request.data.u8(1)
+                }
                 respond(request.command or 0x80, byteArrayOf(featureReplyStatus.toByte()), checkNotNull(sessionKey))
             }
             channel == 2 -> {
                 check(encrypted && request.data.isEmpty())
                 val value = queryValues[request.command] ?: 0
-                val data = if (request.command == VehicleFeature.AUTO_POWER_OFF.queryCommand) {
-                    if (truncatedAutoPowerOffReply) byteArrayOf(value.toByte())
-                    else byteArrayOf(value.toByte(), (value ushr 8).toByte())
-                } else byteArrayOf(value.toByte())
+                val data = when (request.command) {
+                    VehicleFeature.BATTERY_CAPACITY.queryCommand -> byteArrayOf(
+                        (reportedBatteryVoltage ?: batteryVoltage).toByte(),
+                        (reportedBatteryAh ?: batteryAh).toByte(),
+                    )
+                    VehicleFeature.AUTO_POWER_OFF.queryCommand -> if (truncatedAutoPowerOffReply) {
+                        byteArrayOf(value.toByte())
+                    } else byteArrayOf(value.toByte(), (value ushr 8).toByte())
+                    else -> byteArrayOf(value.toByte())
+                }
                 respond(request.command or 0x80, data, checkNotNull(sessionKey))
             }
             else -> error("Unexpected request on channel $channel: ${request.command}")
@@ -220,6 +238,60 @@ fun runVehicleFeatureChecks() {
             val failure = expectFeatureFailure { driver.setFeature(VehicleFeature.AUTO_POWER_OFF, 600) }
             check(failure is VehicleCommandRejected && failure.status == 6)
             assertActualStandardFeaturePacket(transport, 1, 10, byteArrayOf(0x58, 0x02))
+            check(driver.isAuthorized)
+            driver.close()
+        },
+        "battery capacity preserves voltage and confirms the requested amp-hour value" to {
+            val ownerKey = featureHex("00112233445566778899AABBCCDDEEFF")
+            val transport = FeatureFakeTransport(ownerKey, batteryVoltage = 84, initialBatteryAh = 18)
+            val driver = authenticateFeatureDriver(transport)
+            val feature = VehicleFeature.BATTERY_CAPACITY
+            check(feature.standardCommand == 50 && feature.queryCommand == 50 && feature.values == 11..49)
+            check(driver.setFeature(feature, 37) == FeatureValue(37, readBack = true))
+            val messages = transport.observed
+            val initialRead = messages.last { it.channel == 2 && it.command == 50 }
+            check(initialRead.data.isEmpty() && initialRead.encrypted)
+            val setting = messages.last { it.channel == 1 && it.command == 50 }
+            check(setting.encrypted)
+            featureAssertBytes(byteArrayOf(84.toByte(), 37), setting.data)
+            val finalRead = messages.last { it.channel == 2 && it.command == 50 }
+            check(finalRead.data.isEmpty() && finalRead.encrypted)
+            driver.close()
+        },
+        "battery capacity refuses unknown voltage before sending a setting" to {
+            val ownerKey = featureHex("00112233445566778899AABBCCDDEEFF")
+            val transport = FeatureFakeTransport(ownerKey, reportedBatteryVoltage = 255)
+            val driver = authenticateFeatureDriver(transport)
+            val before = transport.wirePackets.size
+            expectFeatureFailure { driver.setFeature(VehicleFeature.BATTERY_CAPACITY, 30) }
+            check(transport.wirePackets.size == before + 1)
+            check(transport.observed.last().let { it.channel == 2 && it.command == 50 })
+            check(transport.observed.none { it.channel == 1 && it.command == 50 })
+            driver.close()
+        },
+        "battery capacity setting is not reported confirmed when readback stays old" to {
+            val ownerKey = featureHex("00112233445566778899AABBCCDDEEFF")
+            val transport = FeatureFakeTransport(
+                ownerKey,
+                batteryVoltage = 72,
+                initialBatteryAh = 20,
+                applyBatteryChanges = false,
+            )
+            val driver = AimaStandardVehicleDriver(
+                VehicleCredentials(AimaProtocol.STANDARD, k1 = "00112233445566778899aabbccddeeff"),
+                transport,
+                timeoutMs = 40,
+            ).also { it.authenticate() }
+            expectFeatureFailure { driver.setFeature(VehicleFeature.BATTERY_CAPACITY, 30) }
+            val setting = transport.observed.last { it.channel == 1 && it.command == 50 }
+            featureAssertBytes(byteArrayOf(72, 30), setting.data)
+            driver.close()
+        },
+        "battery capacity query rejects a value outside the official range" to {
+            val ownerKey = featureHex("00112233445566778899AABBCCDDEEFF")
+            val transport = FeatureFakeTransport(ownerKey, initialBatteryAh = 50)
+            val driver = authenticateFeatureDriver(transport)
+            expectFeatureFailure { driver.readFeature(VehicleFeature.BATTERY_CAPACITY) }
             check(driver.isAuthorized)
             driver.close()
         },

@@ -75,6 +75,72 @@ class VehicleFeaturePanelTest {
     }
 
     @Test
+    fun yadeaClassicShowsOnlySeatLockFeature() {
+        setVehicleScreen(VehicleProtocol.YADEA_CLASSIC)
+        expandVehicleFeatures()
+
+        compose.onNodeWithTag("feature_SEAT_LOCK").assertExists()
+        VehicleFeature.entries.filter { it != VehicleFeature.SEAT_LOCK }.forEach { feature ->
+            compose.onNodeWithTag("feature_${feature.name}").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun yadeaNusScooterShowsAllScooterFeaturesAndFactoryReset() {
+        setVehicleScreen(VehicleProtocol.YADEA_SCOOTER)
+        expandVehicleFeatures()
+
+        val expected = scooterFeatures + VehicleFeature.FACTORY_RESET
+        expected.forEach { feature -> compose.onNodeWithTag("feature_${feature.name}").assertExists() }
+        VehicleFeature.entries.filterNot { it in expected }.forEach { feature ->
+            compose.onNodeWithTag("feature_${feature.name}").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun yadeaScooterTtpOmitsFactoryResetAndProvidesScooterChoices() {
+        val requests = mutableListOf<FeatureRequest>()
+        setVehicleScreen(VehicleProtocol.YADEA_SCOOTER_TTP, onFeatureAction = { requests += it })
+        expandVehicleFeatures()
+
+        scooterFeatures.forEach { feature -> compose.onNodeWithTag("feature_${feature.name}").assertExists() }
+        compose.onNodeWithTag("feature_${VehicleFeature.FACTORY_RESET.name}").assertDoesNotExist()
+        VehicleFeature.entries.filterNot { it in scooterFeatures }.forEach { feature ->
+            compose.onNodeWithTag("feature_${feature.name}").assertDoesNotExist()
+        }
+
+        listOf("弱", "中", "强").forEach { label ->
+            compose.onNodeWithTag("feature_ENERGY_RECOVERY").performScrollTo().performClick()
+            compose.onNodeWithText(label).performClick()
+        }
+        listOf("1挡", "2挡", "3挡").forEach { label ->
+            compose.onNodeWithTag("feature_SCOOTER_GEAR").performScrollTo().performClick()
+            compose.onNodeWithText(label).performClick()
+        }
+
+        compose.onNodeWithTag("feature_SCOOTER_DISTANCE_UNIT").performScrollTo().performClick()
+        compose.onNodeWithTag("featureEnable").assertTextEquals("英里").performClick()
+        compose.onNodeWithTag("feature_SCOOTER_DISTANCE_UNIT").performScrollTo().performClick()
+        compose.onNodeWithTag("featureDisable").assertTextEquals("公里").performClick()
+
+        compose.runOnIdle {
+            assertEquals(
+                listOf(
+                    FeatureRequest(VehicleFeature.ENERGY_RECOVERY, 1),
+                    FeatureRequest(VehicleFeature.ENERGY_RECOVERY, 2),
+                    FeatureRequest(VehicleFeature.ENERGY_RECOVERY, 3),
+                    FeatureRequest(VehicleFeature.SCOOTER_GEAR, 1),
+                    FeatureRequest(VehicleFeature.SCOOTER_GEAR, 2),
+                    FeatureRequest(VehicleFeature.SCOOTER_GEAR, 3),
+                    FeatureRequest(VehicleFeature.SCOOTER_DISTANCE_UNIT, 1),
+                    FeatureRequest(VehicleFeature.SCOOTER_DISTANCE_UNIT, 0),
+                ),
+                requests.toList(),
+            )
+        }
+    }
+
+    @Test
     fun standardFeatureDialogDispatchesEnableDisableAndReadRequests() {
         val requests = mutableListOf<FeatureRequest>()
         setVehicleScreen(AimaProtocol.STANDARD, onFeatureAction = { requests += it })
@@ -281,6 +347,14 @@ class VehicleFeaturePanelTest {
     private companion object {
         const val firstAddress = "02:11:22:33:44:55"
         const val secondAddress = "02:66:77:88:99:AA"
+        val scooterFeatures = setOf(
+            VehicleFeature.SCOOTER_GEAR,
+            VehicleFeature.SCOOTER_DISTANCE_UNIT,
+            VehicleFeature.SCOOTER_HEADLIGHT,
+            VehicleFeature.CRUISE_CONTROL,
+            VehicleFeature.ENERGY_RECOVERY,
+            VehicleFeature.TRACTION_CONTROL,
+        )
         val testVehicles = listOf(
             AssociatedVehicle(firstAddress, "测试车辆甲"),
             AssociatedVehicle(secondAddress, "测试车辆乙"),

@@ -21,6 +21,12 @@ private fun standardExpectFailure(block: () -> Unit) {
     check(runCatching(block).isFailure) { "Expected operation to fail" }
 }
 
+private fun verifyStandardResetPayload(data: ByteArray, key: ByteArray) {
+    check(data.size == 48)
+    val random = data.copyOfRange(0, 16)
+    standardAssertBytes(StandardTestOracle.sha256(random + key), data.copyOfRange(16, 48))
+}
+
 private data class StandardOracleReply(val command: Int, val data: ByteArray)
 
 /** Independent wire oracle used by the synthetic vehicle; expected fixed frames are hard-coded below. */
@@ -118,7 +124,7 @@ private class StandardFakeTransport(
     val selectedChannels = mutableListOf<Int>()
 
     private val authChallenge = standardHex("101112131415161718191A1B1C1D1E1F")
-    private val bikeRandom = standardHex("A0A1A2A3A4A5A6A7")
+    private val bikeRandom = standardHex("A0A1A2A3A4A5A6A7A8A9AAABACADAEAF")
     private val bindChallenge = standardHex("202122232425262728292A2B2C2D2E2F")
 
     override fun connect() {
@@ -164,9 +170,7 @@ private class StandardFakeTransport(
     private fun handleReset(message: StandardObservedMessage) {
         check(!enrollment && !message.encrypted)
         val key = checkNotNull(ownerKey)
-        check(message.data.size == 48)
-        val random = message.data.copyOfRange(32, 48)
-        standardAssertBytes(StandardTestOracle.sha256(random + key), message.data.copyOfRange(0, 32))
+        verifyStandardResetPayload(message.data, key)
         resetSeen = true
     }
 
@@ -174,7 +178,7 @@ private class StandardFakeTransport(
         check(!enrollment && resetSeen && message.encrypted)
         check(message.data.contentEquals(byteArrayOf(0)))
         val key = checkNotNull(ownerKey)
-        sessionKey = StandardTestOracle.sha256(key + authChallenge.copyOfRange(0, 8)).copyOf(16)
+        sessionKey = StandardTestOracle.sha256(key + authChallenge.copyOf(16)).copyOf(16)
         respond(message.command or 0x80, authChallenge, key)
     }
 
@@ -182,10 +186,10 @@ private class StandardFakeTransport(
         check(enrollment && !message.encrypted)
         val factory = checkNotNull(factoryKey)
         check(message.data.size == 48)
-        val random = message.data.copyOfRange(32, 48)
-        standardAssertBytes(StandardTestOracle.sha256(factory + random), message.data.copyOfRange(0, 32))
+        val random = message.data.copyOfRange(0, 16)
+        standardAssertBytes(StandardTestOracle.sha256(random + factory), message.data.copyOfRange(16, 48))
         phoneRandom = random
-        val proof = StandardTestOracle.sha256(bikeRandom + factory).copyOf(16)
+        val proof = StandardTestOracle.sha256(bikeRandom + factory)
         if (corruptFactoryProof) proof[0] = (proof[0].toInt() xor 1).toByte()
         ownerKey = StandardTestOracle.sha256(random + bikeRandom + factory).copyOf(16)
         respond(message.command or 0x80, bikeRandom + proof, null)
@@ -196,7 +200,7 @@ private class StandardFakeTransport(
         check(message.data.contentEquals(byteArrayOf(0)))
         val key = checkNotNull(ownerKey)
         check(phoneRandom != null)
-        sessionKey = StandardTestOracle.sha256(key + bindChallenge.copyOfRange(0, 8)).copyOf(16)
+        sessionKey = StandardTestOracle.sha256(key + bindChallenge.copyOf(16)).copyOf(16)
         respond(message.command or 0x80, bindChallenge, key)
     }
 
@@ -276,6 +280,14 @@ fun runStandardProtocolChecks() {
                 standardHex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"),
                 StandardTestOracle.sha256("abc".toByteArray(US_ASCII)),
             )
+        },
+        "reset proof uses random then digest and rejects the former reversed layout" to {
+            val key = standardHex("00112233445566778899AABBCCDDEEFF")
+            val random = standardHex("101112131415161718191A1B1C1D1E1F")
+            verifyStandardResetPayload(random + StandardTestOracle.sha256(random + key), key)
+            standardExpectFailure {
+                verifyStandardResetPayload(StandardTestOracle.sha256(random + key) + random, key)
+            }
         },
         "decoder rejects bad CRC, tampered ciphertext, invalid length, and plaintext auth reply" to {
             val codec = AimaStandardCodec()
@@ -361,8 +373,8 @@ fun runStandardProtocolChecks() {
             check(confirmation.encrypted)
             standardAssertBytes(byteArrayOf(0), confirmation.data)
 
-            val phoneRandom = bind.data.copyOfRange(32, 48)
-            val bikeRandom = standardHex("A0A1A2A3A4A5A6A7")
+            val phoneRandom = bind.data.copyOfRange(0, 16)
+            val bikeRandom = standardHex("A0A1A2A3A4A5A6A7A8A9AAABACADAEAF")
             val expectedOwnerKey = StandardTestOracle.sha256(phoneRandom + bikeRandom + factoryKey).copyOf(16)
             val saved = checkNotNull(established)
             standardAssertBytes(expectedOwnerKey, standardHex(checkNotNull(saved.k1)))
@@ -387,8 +399,8 @@ fun runStandardProtocolChecks() {
             standardExpectFailure { driver.authenticate() }
             check(!driver.isAuthorized && transport.closed)
             val bind = transport.observed.single { it.channel == 0 && it.command == 1 }
-            val phoneRandom = bind.data.copyOfRange(32, 48)
-            val bikeRandom = standardHex("A0A1A2A3A4A5A6A7")
+            val phoneRandom = bind.data.copyOfRange(0, 16)
+            val bikeRandom = standardHex("A0A1A2A3A4A5A6A7A8A9AAABACADAEAF")
             val expectedOwnerKey = StandardTestOracle.sha256(phoneRandom + bikeRandom + factoryKey).copyOf(16)
             val saved = checkNotNull(established)
             standardAssertBytes(expectedOwnerKey, standardHex(checkNotNull(saved.k1)))
