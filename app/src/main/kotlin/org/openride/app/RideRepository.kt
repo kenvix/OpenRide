@@ -20,16 +20,27 @@ data class RideSettings(
     val selected: String = "",
     val monitoring: Boolean = false,
     val automaticUnlock: Boolean = false,
+    val automaticPowerOn: Boolean = false,
+    val automaticRetries: Int = 2,
+    val automaticRetrySeconds: Int = 2,
+    val shortcutFindWhenPowered: Boolean = false,
+    val activeScanTriggerRssi: Int = -95,
+    val activeScanIntervalSeconds: Int = 2,
+    val activeScanCount: Int = 5,
     val enterRssi: Int = -62,
     val calibrationRssi: Int? = null,
     val distanceHalfMeters: Int = 4,
     val dwellSeconds: Int = 2,
+    val minSamples: Int = 3,
     val cooldownSeconds: Int = 60,
     val theme: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
 ) {
     fun calibration() = calibrationRssi?.let { DistanceCalibration(it) }
-    fun proximity(background: Boolean = false) = ProximityConfig(enterRssi = calibration()?.threshold(distanceHalfMeters) ?: enterRssi, dwellMs = dwellSeconds * 1000L, maxSampleGapMs = if (background) 6000 else 2500)
+    fun proximity(background: Boolean = false): ProximityConfig {
+        val threshold=calibration()?.threshold(distanceHalfMeters) ?: enterRssi
+        return ProximityConfig(enterRssi=threshold,dwellMs=dwellSeconds*1000L,minSamples=minSamples,maxSampleGapMs=if(background)6000 else 2500)
+    }
 }
 data class AssociatedVehicle(val address: String, val name: String, val id: Int? = null)
 data class MonitorSnapshot(
@@ -51,6 +62,12 @@ data class DemoSnapshot(
 data class RideEvent(val id: String, val time: Long, val title: String, val detail: String, val demo: Boolean)
 
 class RideApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        val failures=VehicleKeyStore(this).migrateLegacy()+CloudSessionStore(this).migrateLegacy()
+        if(failures > 0) android.util.Log.w("OpenRideBackup","Unable to migrate $failures saved credential records")
+    }
+    internal val connections by lazy { VehicleConnections(this) }
     val repository by lazy { RideRepository(this) }
     internal val registration by lazy { PresenceRegistration(this) }
     internal val control by lazy { RealVehicleControl(this) }
@@ -58,7 +75,7 @@ class RideApplication : Application() {
         val keys=VehicleKeyStore(this)
         val known: (String) -> VehicleProtocol? = { address -> runCatching { keys.read(address)?.protocol }.getOrNull() }
         CloudAccountController(this,mapOf(VehicleBrand.AIMA to AimaCloudClient(existingProtocol=known),
-            VehicleBrand.YADEA to YadeaCloudClient(CloudDeviceIdentity.get(this),existingProtocol=known)),control::saveCloudKey)
+            VehicleBrand.YADEA to YadeaCloudClient(CloudDeviceIdentity.get(this),existingProtocol=known)),control::saveCloudKey,control::establishOwner)
     }
 }
 internal val Context.rideRepository get() = (applicationContext as RideApplication).repository
@@ -69,8 +86,16 @@ class RideRepository(private val context: Context) {
         val selected = stringPreferencesKey("selected")
         val monitoring = booleanPreferencesKey("monitoring")
         val automatic = booleanPreferencesKey("automatic_unlock")
+        val automaticPower = booleanPreferencesKey("automatic_power_on")
+        val retries = intPreferencesKey("automatic_retries")
+        val retrySeconds = intPreferencesKey("automatic_retry_seconds")
+        val shortcutFind = booleanPreferencesKey("shortcut_find_when_powered")
+        val activeTrigger = intPreferencesKey("active_scan_trigger_rssi")
+        val activeInterval = intPreferencesKey("active_scan_interval_seconds")
+        val activeCount = intPreferencesKey("active_scan_count")
         val enter = intPreferencesKey("enter")
         val dwell = intPreferencesKey("dwell")
+        val samples = intPreferencesKey("min_samples")
         val cooldown = intPreferencesKey("cooldown")
         val theme = stringPreferencesKey("theme")
         val dynamic = booleanPreferencesKey("dynamic")
@@ -85,11 +110,19 @@ class RideRepository(private val context: Context) {
         return RideSettings(
         selected = selected,
         monitoring = p[Keys.monitoring] ?: false,
-        automaticUnlock = p[Keys.automatic] ?: false,
-        enterRssi = (p[Keys.enterFor(selected)] ?: p[Keys.enter] ?: -62).coerceIn(-85, -45),
+        automaticUnlock = (p[Keys.automatic] ?: false) && !(p[Keys.automaticPower] ?: false),
+        automaticPowerOn = p[Keys.automaticPower] ?: false,
+        automaticRetries = (p[Keys.retries] ?: 2).coerceIn(0,5),
+        automaticRetrySeconds = (p[Keys.retrySeconds] ?: 2).coerceIn(1,10),
+        shortcutFindWhenPowered = p[Keys.shortcutFind] ?: false,
+        activeScanTriggerRssi = (p[Keys.activeTrigger] ?: -95).coerceIn(-120,0),
+        activeScanIntervalSeconds = (p[Keys.activeInterval] ?: 2).coerceIn(1,30),
+        activeScanCount = (p[Keys.activeCount] ?: 5).coerceIn(1,20),
+        enterRssi = (p[Keys.enterFor(selected)] ?: p[Keys.enter] ?: -62).coerceIn(-100, -45),
         calibrationRssi = p[Keys.calibrationFor(selected)]?.takeIf { it in -110..-20 },
         distanceHalfMeters = (p[Keys.distanceFor(selected)] ?: 4).coerceIn(1,10),
-        dwellSeconds = (p[Keys.dwell] ?: 2).coerceIn(1, 5),
+        dwellSeconds = (p[Keys.dwell] ?: 2).coerceIn(0, 5),
+        minSamples = (p[Keys.samples] ?: 3).coerceIn(1,5),
         cooldownSeconds = (p[Keys.cooldown] ?: 60).coerceIn(15, 120),
         theme = runCatching { ThemeMode.valueOf(p[Keys.theme] ?: "SYSTEM") }.getOrDefault(ThemeMode.SYSTEM),
         dynamicColor = p[Keys.dynamic] ?: true,
@@ -112,11 +145,25 @@ class RideRepository(private val context: Context) {
         scope.launch { settings.collect { s -> demoSession?.reconfigure(s.proximity(),s.cooldownSeconds * 1000L) } }
     }
     suspend fun change(transform: (RideSettings) -> RideSettings) {
+        var resetAutomaticAddress: String? = null
         context.rideData.edit { p ->
             val previous = read(p)
-            val s = transform(previous)
+            val requested = transform(previous)
+            val s=if(requested.automaticPowerOn && requested.automaticUnlock) {
+                if(requested.automaticUnlock && !previous.automaticUnlock) requested.copy(automaticPowerOn=false)
+                else requested.copy(automaticUnlock=false)
+            } else requested
+            if((s.automaticPowerOn || s.automaticUnlock) &&
+                (s.automaticPowerOn != previous.automaticPowerOn || s.automaticUnlock != previous.automaticUnlock)) resetAutomaticAddress=s.selected
             p[Keys.selected] = s.selected; p[Keys.monitoring] = s.monitoring
             p[Keys.automatic] = s.automaticUnlock
+            p[Keys.automaticPower] = s.automaticPowerOn
+            p[Keys.retries] = s.automaticRetries
+            p[Keys.retrySeconds] = s.automaticRetrySeconds
+            p[Keys.shortcutFind] = s.shortcutFindWhenPowered
+            p[Keys.activeTrigger] = s.activeScanTriggerRssi.coerceIn(-120,0)
+            p[Keys.activeInterval] = s.activeScanIntervalSeconds.coerceIn(1,30)
+            p[Keys.activeCount] = s.activeScanCount.coerceIn(1,20)
             if (previous.selected == s.selected) {
                 p[Keys.enterFor(s.selected)] = s.enterRssi
                 p[Keys.distanceFor(s.selected)] = s.distanceHalfMeters
@@ -124,8 +171,10 @@ class RideRepository(private val context: Context) {
                 if (s.calibrationRssi != null) p[key] = s.calibrationRssi else p.remove(key)
             }
             p[Keys.dwell] = s.dwellSeconds; p[Keys.cooldown] = s.cooldownSeconds
+            p[Keys.samples] = s.minSamples
             p[Keys.theme] = s.theme.name; p[Keys.dynamic] = s.dynamicColor
         }
+        resetAutomaticAddress?.takeIf { it.isNotEmpty() }?.let { context.vehicleControl.automaticModeChanged(it) }
     }
     fun update(transform: (RideSettings) -> RideSettings) { scope.launch { runCatching { change(transform) }.onFailure { message.emit("无法保存设置") } } }
     fun notify(text: String) { message.tryEmit(text) }

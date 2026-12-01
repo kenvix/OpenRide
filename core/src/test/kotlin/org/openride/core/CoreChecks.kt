@@ -11,6 +11,7 @@ private fun depart(e: ProximityEngine, start: Long): List<ProximityEvent> = (0..
 fun main() {
     val tests = linkedMapOf<String, () -> Unit>(
         "configuration bounds" to { check(runCatching { ProximityConfig(enterRssi = 0) }.isFailure) },
+        "minimum manual sensitivity threshold is accepted" to { assertEquals(-100, ProximityConfig(enterRssi = -100).enterRssi); check(runCatching { ProximityConfig(enterRssi = -101) }.isFailure) },
         "default exit threshold" to { assertEquals(-75, ProximityConfig().exitRssi) },
         "continuous approach" to { assertEquals(ProximityEvent.NEAR, approach(ProximityEngine(config))) },
         "single strong sample" to { val e = ProximityEngine(config); assertEquals(ProximityEvent.NONE, e.sample(-45, 0)); assertEquals(ProximityEvent.NONE, e.tick(1500)) },

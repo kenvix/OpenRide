@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="file" path="credentials/" requireFlags="clientSideEncryption" />
+    <include domain="file" path="datastore/" requireFlags="clientSideEncryption" />
+    <include domain="sharedpref" path="vehicle_keys.xml" requireFlags="clientSideEncryption" />
+    <include domain="sharedpref" path="cloud_accounts.xml" requireFlags="clientSideEncryption" />
+    <include domain="sharedpref" path="cloud_device.xml" requireFlags="clientSideEncryption" />
+    <include domain="sharedpref" path="vehicle_shortcuts.xml" requireFlags="clientSideEncryption" />
+</full-backup-content>

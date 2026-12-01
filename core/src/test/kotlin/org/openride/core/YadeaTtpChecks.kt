@@ -28,7 +28,7 @@ private fun ttpStateFrame(lockField: Int, powerField: Int, size: Int = 82): Byte
     frame[1] = 0x44
     frame[2] = 0x3E
     frame[3] = (size - 7).toByte()
-    if (size > 8) frame[8] = lockField.toByte()
+    if (size > 77) frame[77] = lockField.toByte()
     if (size > 78) frame[78] = powerField.toByte()
     val checksumOffset = size - 3
     frame[checksumOffset] = (2 until checksumOffset).sumOf { frame[it].toInt() and 255 }.toByte()
@@ -230,7 +230,7 @@ fun runYadeaTtpChecks() {
     check(authenticated.lock() == VehicleDriver.Result.CONFIRMED && authenticated.isLocked == true)
     check(authenticated.power(true) == VehicleDriver.Result.CONFIRMED && authenticated.isPowered == true)
     check(authenticated.power(false) == VehicleDriver.Result.CONFIRMED && authenticated.isPowered == false)
-    check(authenticated.find() == VehicleDriver.Result.CONFIRMED)
+    check(authenticated.find() == VehicleDriver.Result.SENT)
     check(authenticated.setFeature(VehicleFeature.SEAT_LOCK, 1) == FeatureValue(1, readBack = false))
     check(9 in fragmentedTransport.decodedCommands)
     val writesBeforeUnsupported = fragmentedTransport.commandWrites.size
@@ -265,7 +265,7 @@ fun runYadeaTtpChecks() {
     check(shortChallengeTransport.authenticationWrites.isEmpty())
 
     val stateCodec = YadeaTtpCodec()
-    for ((field, expected) in listOf(0 to false, 1 to true, 3 to true, 2 to null)) {
+    for ((field, expected) in listOf(0 to false, 1 to true, 2 to null, 3 to null)) {
         check(stateCodec.decodeState(ttpStateFrame(field, 0)).locked == expected)
     }
     for ((field, expected) in listOf(0 to true, 7 to true, 8 to false, 16 to false, 17 to null)) {
@@ -302,7 +302,7 @@ fun runYadeaTtpChecks() {
     val staleTransport = TtpFakeTransport(responseStates = staleStates)
     val staleDriver = ttpDriver(staleTransport)
     staleDriver.authenticate()
-    check(staleDriver.unlock() == VehicleDriver.Result.FAILED)
+    check(staleDriver.unlock() == VehicleDriver.Result.SENT)
     check(staleDriver.isLocked == true && staleDriver.isAuthorized)
     staleDriver.close()
 
@@ -311,7 +311,7 @@ fun runYadeaTtpChecks() {
     val unknownDriver = ttpDriver(unknownTransport)
     unknownDriver.authenticate()
     check(unknownDriver.isLocked == null && unknownDriver.isPowered == null)
-    check(unknownDriver.unlock() == VehicleDriver.Result.FAILED)
+    check(unknownDriver.unlock() == VehicleDriver.Result.SENT)
     check(unknownDriver.isLocked == null && unknownDriver.isAuthorized)
     unknownDriver.close()
 
@@ -319,7 +319,7 @@ fun runYadeaTtpChecks() {
     val timeoutDriver = ttpDriver(timeoutTransport)
     timeoutDriver.authenticate()
     timeoutTransport.dropStateQueries = true
-    check(timeoutDriver.power(true) == VehicleDriver.Result.FAILED)
-    check(!timeoutDriver.isAuthorized && timeoutTransport.closed)
+    check(timeoutDriver.power(true) == VehicleDriver.Result.SENT)
+    check(timeoutDriver.isAuthorized && !timeoutTransport.closed)
     println("PASS YADEA TTP protocol checks")
 }

@@ -257,7 +257,7 @@ fun runYadeaClassicChecks() {
     check(authenticated.lock() == VehicleDriver.Result.CONFIRMED)
     check(authenticated.isLocked == true)
     assertClassicBytes(classicHex("070101"), fragmentedAckTransport.commandWrites.last())
-    check(authenticated.find() == VehicleDriver.Result.CONFIRMED)
+    check(authenticated.find() == VehicleDriver.Result.SENT)
     assertClassicBytes(classicHex("070103"), fragmentedAckTransport.commandWrites.last())
     authenticated.setting(YadeaSettingAction.ClassicColor(255, 20, 30))
     assertClassicBytes(classicHex("27025a141e"), fragmentedAckTransport.commandWrites.last())
@@ -327,7 +327,7 @@ fun runYadeaClassicChecks() {
     val staleTransport = ClassicFakeTransport().also { it.rejectControlChanges = true }
     val staleDriver = classicDriver(staleTransport)
     staleDriver.authenticate()
-    check(staleDriver.unlock() == VehicleDriver.Result.FAILED)
+    check(staleDriver.unlock() == VehicleDriver.Result.SENT)
     check(staleDriver.isAuthorized && staleDriver.isLocked == true)
     check(staleTransport.commandWrites.count { it.contentEquals(classicHex("070102")) } == 1)
     staleDriver.close()
@@ -336,7 +336,7 @@ fun runYadeaClassicChecks() {
     val unknownDriver = classicDriver(unknownTransport)
     unknownDriver.authenticate()
     unknownTransport.unknownStatus = true
-    check(unknownDriver.unlock() == VehicleDriver.Result.FAILED)
-    check(!unknownDriver.isAuthorized && unknownTransport.closed)
+    check(unknownDriver.unlock() == VehicleDriver.Result.SENT)
+    check(unknownDriver.isAuthorized && !unknownTransport.closed)
     println("PASS YADEA Classic protocol checks")
 }

@@ -30,7 +30,7 @@ class YadeaTtpCodec {
         require(frame.u16(frame.size-2) == 0x4B4A) { "Invalid Yadea state trailer" }
         val end = frame.size-3
         require(frame.copyOfRange(2,end).sumOf { it.toInt() and 255 } and 255 == frame.u8(end)) { "Invalid Yadea state checksum" }
-        val locked = when(frame.u8(8) and 7) { 0 -> false; 1,3 -> true; else -> null }
+        val locked = if(end > 77) when(frame.u8(77) and 3) { 0 -> false; 1 -> true; else -> null } else null
         val powered = if(end > 78) when(frame.u8(78) and 31) { in 0..7 -> true; in 8..16 -> false; else -> null } else null
         return YadeaTtpState(locked,powered)
     }
@@ -82,7 +82,10 @@ class YadeaTtpVehicleDriver(private val credentials: VehicleCredentials, private
             }
             require(response.u16(0) == 0x5A96 && response.u8(4) == 0) { "Yadea rejected the owner token" }
             isAuthorized = true
-            queryState()
+            try { queryState() }
+            catch(error: Exception) {
+                if(error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+            }
         } catch(error: Exception) { close(); throw error }
     }
 
@@ -113,10 +116,15 @@ class YadeaTtpVehicleDriver(private val credentials: VehicleCredentials, private
 
     private fun control(command: Int): VehicleDriver.Result {
         if(!isAuthorized) return VehicleDriver.Result.NOT_AUTHORIZED
+        var written=false
         return try {
             val deadline = System.nanoTime()+timeoutMs*1_000_000
             transport.selectChannel(1)
             transport.write(codec.command(command,credentials.bindingType))
+            written=true
+            if(command == 5) return VehicleDriver.Result.SENT
+            if(command in 1..2) isPowered=null
+            if(command in 3..4) isLocked=null
             repeat(3) { attempt ->
                 val remaining = (deadline-System.nanoTime())/1_000_000
                 check(remaining > 0) { "Yadea control confirmation timed out" }
@@ -125,8 +133,11 @@ class YadeaTtpVehicleDriver(private val credentials: VehicleCredentials, private
                 if(confirmed) return VehicleDriver.Result.CONFIRMED
                 if(attempt < 2) Thread.sleep(minOf(150L,((deadline-System.nanoTime())/1_000_000).coerceAtLeast(0)))
             }
-            VehicleDriver.Result.FAILED
-        } catch(_: Exception) { close(); VehicleDriver.Result.FAILED }
+            VehicleDriver.Result.SENT
+        } catch(error: Exception) {
+            if(error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+            if(written) VehicleDriver.Result.SENT else { close(); VehicleDriver.Result.FAILED }
+        }
     }
 
     @Synchronized override fun setFeature(feature: VehicleFeature, value: Int): FeatureValue {

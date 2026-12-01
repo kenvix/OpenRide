@@ -13,9 +13,55 @@ internal class AimaCloudClient(private val http: CloudHttp = AndroidCloudHttp(),
     override var smsRetrySeconds=60
         private set
 
+    override fun prepareBinding(session: JSONObject, code: String): CloudBindingPlan {
+        val data=request("/veh/vehicle/checkVehicleCode",JSONObject().put("vehicleCode",code),session,mapOf("cdKey" to code)) as? JSONObject
+            ?: throw CloudFailure("车辆校验响应不完整")
+        val vehicle=data.optJSONObject("vehicleInfo") ?: throw CloudFailure("云端未返回车辆信息")
+        val bluetooth=data.optJSONObject("bluetoothInfo")
+        val address=cloudMac(bluetooth?.optString("bluetoothBle").orEmpty()) ?: cloudMac(vehicle.optString("bluetoothMac")) ?: ""
+        val name=bluetooth?.cloudString("bluetoothName") ?: vehicle.cloudString("vehicleType") ?: "爱玛新车辆"
+        val k0=bluetooth?.cloudString("bluetoothSecretK0")
+        val credentials=if(k0 != null) {
+            if(address.isEmpty()) throw CloudFailure("云端未返回有效的车辆蓝牙地址")
+            if(!k0.matches(Regex("(?i)[0-9a-f]{32}"))) throw CloudFailure("云端返回的车辆出厂密钥格式无效")
+            VehicleCredentials(existingProtocol(address)?.takeIf { it in listOf(VehicleProtocol.STANDARD,VehicleProtocol.STANDARD_2_1) } ?: VehicleProtocol.STANDARD,k0=k0)
+        } else {
+            if(address.isNotEmpty()) throw CloudFailure("云端未提供该车型首次蓝牙配对所需的出厂密钥")
+            null
+        }
+        return CloudBindingPlan(code,address,name,credentials,data)
+    }
+    override fun completeBinding(session: JSONObject, plan: CloudBindingPlan, credentials: VehicleCredentials?) {
+        val body=JSONObject().put("vehicleCode",plan.code)
+        val result=if(plan.credentials != null) {
+            val k1=credentials?.k1 ?: throw CloudFailure("车辆尚未完成车主钥匙配对")
+            body.put("bluetoothSecretK1",k1).put("lat",JSONObject.NULL).put("lng",JSONObject.NULL)
+                .put("country","").put("province","").put("city","")
+            if(plan.data.optString("evcuType") == "30") body.put("evcuType","30")
+            request("/veh/vehicle/bindVehicle",body,session,mapOf("cdKey" to plan.code))
+        } else {
+            val vin=plan.data.optJSONObject("vehicleInfo")?.cloudString("vinCode") ?: throw CloudFailure("该车辆未提供首次绑定所需的车架号")
+            request("/veh/vehicle/getBluetoothSecretkey",JSONObject().put("vinCode",vin),session)
+            request("/veh/vehicle/bind2",body,session)
+        }
+        if(result == false) throw CloudFailure("车辆绑定未完成，请检查车辆状态后重试")
+    }
+
     override fun sendCode(phone: String) {
+        sendSms(phone,"2")
+    }
+    override fun sendRegistrationCode(phone: String) { sendSms(phone,"1") }
+    override fun register(phone: String, code: String, password: String): JSONObject? {
+        requireCloudPhone(phone); requireCloudCode(code); requireCloudPassword(password)
+        val digest=java.security.MessageDigest.getInstance("MD5").digest(password.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02X".format(it.toInt() and 255) }
+        val result=request("/user/appUser/registration",JSONObject().put("mobile",phone).put("smsCode",code).put("password",digest))
+        if(result == false) throw CloudFailure("注册未完成，请检查验证码后重试")
+        return null
+    }
+    private fun sendSms(phone: String, type: String) {
         requireCloudPhone(phone)
-        val data=request("/user/appUser/sendSmsCode",JSONObject().put("mobile",phone).put("type","2"))
+        val data=request("/user/appUser/sendSmsCode",JSONObject().put("mobile",phone).put("type",type))
         if(data is JSONObject) {
             val delay=data.optInt("buttonLockedRemainingSeconds",0).coerceIn(0,3600)
             if(data.has("result") && !data.optBoolean("result")) {

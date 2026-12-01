@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.companion.CompanionDeviceManager
 import android.companion.ObservingDevicePresenceRequest
 import android.content.Context
@@ -21,6 +22,15 @@ internal fun Context.adapter(): BluetoothAdapter? = getSystemService(BluetoothMa
 @Suppress("DEPRECATION")
 internal class BluetoothVehicles(private val context: Context) {
     val manager: CompanionDeviceManager? get() = context.getSystemService(CompanionDeviceManager::class.java)
+    fun connected(): List<AssociatedVehicle> {
+        if(!context.bluetoothPermissionsGranted()) return emptyList()
+        val bluetooth=context.getSystemService(BluetoothManager::class.java) ?: return emptyList()
+        return listOf(BluetoothProfile.GATT,BluetoothProfile.GATT_SERVER).flatMap { profile ->
+            runCatching { bluetooth.getConnectedDevices(profile) }.getOrDefault(emptyList())
+        }.distinctBy { it.address.uppercase() }.map { device ->
+            AssociatedVehicle(device.address.uppercase(),device.name?.takeIf { it.isNotBlank() } ?: "蓝牙设备 ${device.address.takeLast(5)}")
+        }
+    }
     fun list(): List<AssociatedVehicle> {
         val cdm = manager ?: return emptyList()
         val pairs: List<Pair<String,Int?>> = if (Build.VERSION.SDK_INT >= 33) cdm.myAssociations.mapNotNull { a -> a.deviceMacAddress?.toString()?.let { it to a.id } }

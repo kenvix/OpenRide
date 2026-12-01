@@ -70,7 +70,7 @@ internal class StandardFrames {
 /** K1 resumes an owner session; K0 establishes a new K1 through the vehicle's binding exchange. */
 class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, private val transport: VehicleTransport,
     private val allowEnrollment: Boolean = false, private val onKeyEstablished: (VehicleCredentials) -> Unit = {},
-    private val timeoutMs: Long = 8000) : ConfigurableVehicleDriver {
+    private val timeoutMs: Long = 4000) : ConfigurableVehicleDriver {
     init { require(credentials.protocol in listOf(VehicleProtocol.STANDARD,VehicleProtocol.STANDARD_2_1)) }
     private val codec = AimaStandardCodec()
     internal val matrixTimeoutMs: Long get() = (timeoutMs*2).coerceIn(1,60000)
@@ -80,9 +80,35 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
     override var isAuthorized = false; private set
     override var isLocked: Boolean? = null; private set
     override var isPowered: Boolean? = null; private set
+    var powerOnAlreadyPowered: Boolean = false; private set
+
+    @Synchronized fun prepareInitialOwner(productKey: String? = null, deviceName: String? = null, deviceSecret: String? = null,
+        verifyPhysicalOwner: Boolean = true, onStage: (Int) -> Unit = {}) {
+        check(allowEnrollment) { "Owner enrollment is disabled" }
+        if(ownerKey != null) return
+        transport.connect()
+        if(productKey != null || deviceName != null || deviceSecret != null) {
+            val product=requireNotNull(productKey).toByteArray(Charsets.UTF_8)
+            val name=requireNotNull(deviceName).toByteArray(Charsets.UTF_8)
+            val secret=AimaCrypto.fromHex(requireNotNull(deviceSecret))
+            require(product.size in 1..255 && name.size in 1..255 && secret.size in 1..255)
+            onStage(0)
+            val payload=byteArrayOf(product.size.toByte())+product+byteArrayOf(name.size.toByte())+name+byteArrayOf(secret.size.toByte())+secret
+            val reply=exchange(4,13,payload,null,10000).data
+            require(reply.isNotEmpty() && reply.u8(0) == 0) { "Vehicle did not accept the IoT configuration" }
+        }
+        if(verifyPhysicalOwner) {
+            onStage(1)
+            val modern=credentials.protocol == VehicleProtocol.STANDARD_2_1
+            val reply=exchange(0,if(modern) 22 else 6,if(modern) byteArrayOf(0) else byteArrayOf(),null,20000).data
+            require(reply.isNotEmpty() && reply.u8(0) == 0) { "Vehicle did not confirm physical owner verification" }
+        }
+        onStage(2)
+    }
 
     @Synchronized override fun authenticate() {
         isAuthorized = false; isLocked = null; isPowered = null; sessionKey = null
+        powerOnAlreadyPowered=false
         try {
             transport.connect()
             val enrolling = ownerKey == null
@@ -126,17 +152,34 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
     @Synchronized override fun queryState() {
         val key = checkNotNull(sessionKey) { "Vehicle authentication is required" }
         isLocked=null; isPowered=null
-        val guard = exchange(2,8,byteArrayOf(),key).data
-        require(guard.isNotEmpty() && guard.u8(0) in 0..3) { "Unknown vehicle guard state" }
-        isLocked = guard.u8(0) != 0
-        val power = exchange(2,2,byteArrayOf(),key).data
-        require(power.isNotEmpty() && power.u8(0) in 0..1) { "Unknown vehicle power state" }
-        isPowered = power.u8(0) == 1
+        var failure: Exception? = null
+        fun readPart(read: () -> Unit) {
+            try { read() }
+            catch(error: Exception) {
+                if(error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+                if(failure == null) failure=error
+            }
+        }
+        readPart {
+            val guard = exchange(2,8,byteArrayOf(),key).data
+            require(guard.isNotEmpty() && guard.u8(0) in 0..3) { "Unknown vehicle guard state" }
+            isLocked = guard.u8(0) != 0
+        }
+        readPart {
+            val power = exchange(2,2,byteArrayOf(),key).data
+            require(power.isNotEmpty()) { "Empty vehicle power state" }
+            isPowered = power.u8(0) > 0
+        }
+        if(isPowered == true) isLocked=false
+        failure?.let { throw it }
     }
 
     @Synchronized override fun unlock() = control(1,0)
     @Synchronized override fun lock() = control(1,1)
-    @Synchronized override fun power(enabled: Boolean) = control(2,if(enabled) 1 else 0)
+    @Synchronized override fun power(enabled: Boolean): VehicleDriver.Result {
+        powerOnAlreadyPowered=false
+        return control(2,if(enabled) 1 else 0)
+    }
     @Synchronized override fun find() = control(4,1)
 
     @Synchronized override fun setFeature(feature: VehicleFeature, value: Int): FeatureValue {
@@ -190,6 +233,12 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
             } catch(_: TimeoutException) { null }
             if(reply != null) {
                 require(reply.data.isNotEmpty()) { "Empty vehicle command reply" }
+                if(command == 2 && value == 1 && reply.data.u8(0) in 0..1) {
+                    powerOnAlreadyPowered=reply.data.u8(0) == 1
+                    isPowered=true
+                    isLocked=false
+                    return VehicleDriver.Result.CONFIRMED
+                }
                 if(reply.data.u8(0) != 0) throw VehicleCommandRejected(reply.data.u8(0))
             }
             if(command == 4) return if(reply != null) VehicleDriver.Result.CONFIRMED else VehicleDriver.Result.SENT
@@ -199,8 +248,11 @@ class AimaStandardVehicleDriver(private val credentials: VehicleCredentials, pri
                 if(remaining <= 0) return@repeat
                 try {
                     val data=exchange(2,if(command == 1) 8 else 2,byteArrayOf(),checkNotNull(sessionKey),minOf(remaining,attemptTimeout)).data
-                    require(data.isNotEmpty() && data.u8(0) in if(command == 1) 0..3 else 0..1) { "Unknown vehicle state" }
-                    if(command == 1) isLocked=data.u8(0) != 0 else isPowered=data.u8(0) == 1
+                    require(data.isNotEmpty() && (command != 1 || data.u8(0) in 0..3)) { "Unknown vehicle state" }
+                    if(command == 1) isLocked=data.u8(0) != 0 else {
+                        isPowered=data.u8(0) > 0
+                        if(isPowered == true) isLocked=false
+                    }
                     if(if(command == 1) isLocked == (value != 0) else isPowered == (value != 0)) return VehicleDriver.Result.CONFIRMED
                 } catch(_: TimeoutException) { }
                 val pause=minOf(500L,(timeoutMs/4).coerceAtLeast(1),((deadline-System.nanoTime())/1_000_000).coerceAtLeast(0))

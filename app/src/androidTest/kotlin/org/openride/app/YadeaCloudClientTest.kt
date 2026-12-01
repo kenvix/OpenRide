@@ -23,13 +23,13 @@ class YadeaCloudClientTest {
     fun smsLoginUsesEncryptedOfficialFieldsAndReturnsSession() {
         val phone = "13800138000"
         val token = "synthetic-yadea-session-token"
-        val userId = "synthetic-yadea-user-42"
+        val userId = "42"
         val deviceId = "synthetic-installation-id"
         val http = RecordingYadeaCloudHttp { request ->
             when (cloudPath(request)) {
                 "user/sendCode" -> success(JSONObject().put("sent", true))
                 "user/loginBySms" -> success(
-                    JSONObject().put("token", token).put("userId", userId).put("tokenExpire", "2099-01-01T00:00:00Z"),
+                    JSONObject().put("token", token).put("id", 42).put("tokenExpire", "2099-01-01T00:00:00Z"),
                 )
                 else -> error("Unexpected fake request: ${cloudPath(request)}")
             }
@@ -59,15 +59,59 @@ class YadeaCloudClientTest {
         assertEquals(YadeaCloudConfiguration.baseUrl + "user/loginBySms", login.url)
         val loginBody = decryptGatewayFields(login)
         assertEquals(
-            setOf("mobile", "code", "loginAppType", "registrationId", "vendorPushId", "_gateway"),
+            setOf("mobile", "code", "loginAppType", "password", "registrationId", "oppoPushId", "_gateway"),
             loginBody.fieldNames(),
         )
         assertEquals(phone, loginBody.getString("mobile"))
         assertEquals("482913", loginBody.getString("code"))
         assertEquals(1, loginBody.getInt("loginAppType"))
-        assertTrue(loginBody.has("registrationId") && loginBody.isNull("registrationId"))
-        assertEquals("", loginBody.getString("vendorPushId"))
+        assertTrue(loginBody.has("password") && loginBody.isNull("password"))
+        assertEquals("", loginBody.getString("registrationId"))
+        assertEquals("", loginBody.getString("oppoPushId"))
         assertCommonHeaders(login, deviceId, null)
+    }
+
+    @Test
+    fun registrationSendsPasswordWhileLoginSendsNullAndBothCacheUserId() {
+        val phone = "13800138000"
+        val code = "482913"
+        val password = "Synthetic-Registration-Password"
+        var responseIndex = 0
+        val replies = listOf(
+            JSONObject().put("token", "synthetic-register-token").put("id", 42),
+            JSONObject().put("token", "synthetic-login-token").put("id", 42),
+        )
+        val http = RecordingYadeaCloudHttp { request ->
+            assertEquals("user/loginBySms", cloudPath(request))
+            success(replies[responseIndex++])
+        }
+        val client = YadeaCloudClient("synthetic-registration-device", http)
+
+        val registered = client.register(phone, code, password)
+        val loggedIn = client.login(phone, code)
+
+        assertEquals("synthetic-register-token", registered.getString("token"))
+        assertEquals("42", registered.getString("userId"))
+        assertFalse(registered.has("password"))
+        assertEquals("synthetic-login-token", loggedIn.getString("token"))
+        assertEquals("42", loggedIn.getString("userId"))
+        assertFalse(loggedIn.has("password"))
+        assertEquals(2, http.requests.size)
+
+        val registrationBody = decryptGatewayFields(http.requests[0])
+        val loginBody = decryptGatewayFields(http.requests[1])
+        val expectedFields = setOf("mobile", "code", "loginAppType", "password", "registrationId", "oppoPushId", "_gateway")
+        assertEquals(expectedFields, registrationBody.fieldNames())
+        assertEquals(expectedFields, loginBody.fieldNames())
+        assertEquals(phone, registrationBody.getString("mobile"))
+        assertEquals(code, registrationBody.getString("code"))
+        assertEquals(password, registrationBody.getString("password"))
+        assertTrue(loginBody.has("password") && loginBody.isNull("password"))
+        listOf(registrationBody, loginBody).forEach { body ->
+            assertEquals(1, body.getInt("loginAppType"))
+            assertEquals("", body.getString("registrationId"))
+            assertEquals("", body.getString("oppoPushId"))
+        }
     }
 
     @Test
@@ -455,11 +499,11 @@ class YadeaCloudClientTest {
         assertEquals("True", originalParameters.getString("_gateway"))
         assertEquals(1, originalParameters.getInt("loginAppType"))
         val input = JSONObject()
-            .put("mobile", originalParameters.get("mobile"))
-            .put("code", originalParameters.get("code"))
-            .put("loginAppType", originalParameters.get("loginAppType"))
-            .put("registrationId", originalParameters.get("registrationId"))
-            .put("vendorPushId", originalParameters.get("vendorPushId"))
+        val parameterNames = originalParameters.keys()
+        while (parameterNames.hasNext()) {
+            val name = parameterNames.next()
+            if (name != "_gateway") input.put(name, originalParameters.get(name))
+        }
         val generated = YadeaCloudGateway.parameters(input, timestamp.toLong())
         val expectedCipher = requestVector.getString("cipher")
         assertTrue("Request vector did not match the gateway encoder", generated["gatewaySign"] == expectedCipher)

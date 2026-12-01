@@ -358,7 +358,7 @@ fun runYadeaScooterChecks() {
                 ignoreLockWrites = true)
             val noChangeDriver = scooterDriver(noChange)
             noChangeDriver.authenticate()
-            check(noChangeDriver.lock() == VehicleDriver.Result.FAILED)
+            check(noChangeDriver.lock() == VehicleDriver.Result.SENT)
             check(noChangeDriver.isAuthorized && noChangeDriver.isLocked == false)
             noChangeDriver.close()
         },

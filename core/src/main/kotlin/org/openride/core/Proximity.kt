@@ -13,9 +13,9 @@ data class ProximityConfig(
 ) {
     val exitRssi: Int get() = enterRssi - hysteresis
     init {
-        require(enterRssi in -90..-40)
+        require(enterRssi in -100..-40)
         require(hysteresis in 6..25 && exitRssi >= -120)
-        require(dwellMs in 500..10000 && lossMs > dwellMs && minSamples >= 2)
+        require(dwellMs in 0..10000 && lossMs > dwellMs && minSamples >= 1)
         require(maxSampleGapMs in 500 until lossMs)
     }
 }
@@ -58,6 +58,14 @@ class ProximityEngine(initialConfig: ProximityConfig = ProximityConfig()) {
         return ProximityEvent.NONE
     }
     fun tick(now: Long): ProximityEvent { clock(now); return expire(now) }
+    fun confirmNear(rssi: Int, now: Long): ProximityEvent {
+        require(rssi in -127..-1)
+        clock(now)
+        val wasNear=near
+        lastSample=now; filtered=rssi.toDouble()
+        near=true; departureRequired=true; clearCandidate()
+        return if(wasNear) ProximityEvent.NONE else ProximityEvent.NEAR
+    }
     fun sample(rssi: Int, now: Long): ProximityEvent {
         clock(now)
         val expiration = expire(now)

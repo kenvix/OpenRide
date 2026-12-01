@@ -8,4 +8,9 @@
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:windowBackground">#F9F9FF</item>
     </style>
+    <style name="ShortcutTheme" parent="android:style/Theme.NoDisplay">
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
 </resources>

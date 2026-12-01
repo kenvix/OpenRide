@@ -52,7 +52,10 @@ class YadeaClassicVehicleDriver(private val credentials: VehicleCredentials, pri
             }
             require(response.contentEquals(byteArrayOf(0x5A,0x96.toByte(),0))) { "Vehicle rejected Classic authentication" }
             isAuthorized = true
-            queryState()
+            try { queryState() }
+            catch(error: Exception) {
+                if(error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+            }
         } catch(error: Exception) { close(); throw error }
     }
 
@@ -77,19 +80,26 @@ class YadeaClassicVehicleDriver(private val credentials: VehicleCredentials, pri
 
     private fun control(command: Int): VehicleDriver.Result {
         if(!isAuthorized) return VehicleDriver.Result.NOT_AUTHORIZED
+        var written=false
         return try {
             transport.selectChannel(1)
             transport.discardResponses()
             transport.write(codec.command(command))
+            written=true
+            if(command in 1..2) isPowered=null
+            if(command in 3..4) isLocked=null
             if(command in listOf(1,2,3,4)) {
                 repeat(3) {
                     queryState()
                     if(when(command) { 1 -> isPowered == true; 2 -> isPowered == false; 3 -> isLocked == true; else -> isLocked == false })
                         return VehicleDriver.Result.CONFIRMED
                 }
-                VehicleDriver.Result.FAILED
-            } else VehicleDriver.Result.CONFIRMED
-        } catch(_: Exception) { close(); VehicleDriver.Result.FAILED }
+                VehicleDriver.Result.SENT
+            } else if(command == 5) VehicleDriver.Result.SENT else VehicleDriver.Result.CONFIRMED
+        } catch(error: Exception) {
+            if(error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+            if(written) VehicleDriver.Result.SENT else { close(); VehicleDriver.Result.FAILED }
+        }
     }
 
     @Synchronized override fun setFeature(feature: VehicleFeature, value: Int): FeatureValue {
@@ -168,13 +178,19 @@ class YadeaScooterVehicleDriver(private val credentials: VehicleCredentials, pri
     override fun find() = VehicleDriver.Result.UNAVAILABLE
     private fun control(command: Int, locked: Boolean): VehicleDriver.Result {
         if(!isAuthorized) return VehicleDriver.Result.NOT_AUTHORIZED
+        var written=false
         return try {
             transport.selectChannel(channel)
             discard()
             transport.write(codec.command(command,positionXor))
+            written=true
+            state=null
             repeat(3) { queryState(); if(isLocked == locked) return VehicleDriver.Result.CONFIRMED }
-            VehicleDriver.Result.FAILED
-        } catch(_: Exception) { close(); VehicleDriver.Result.FAILED }
+            VehicleDriver.Result.SENT
+        } catch(error: Exception) {
+            if(error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+            if(written) VehicleDriver.Result.SENT else { close(); VehicleDriver.Result.FAILED }
+        }
     }
 
     @Synchronized override fun readFeature(feature: VehicleFeature): FeatureValue {

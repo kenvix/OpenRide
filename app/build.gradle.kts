@@ -11,8 +11,8 @@ android {
         applicationId = "org.openride.app"
         minSdk = 31
         targetSdk = 37
-        versionCode = 9
-        versionName = "0.7.1"
+        versionCode = 26
+        versionName = "0.11.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions {

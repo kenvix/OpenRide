@@ -101,6 +101,113 @@ class CloudAccountControllerTest {
     }
 
     @Test
+    fun registrationSessionIsAcceptedAndStoredWithoutThePassword() = runBlocking {
+        val password = "Synthetic-Registration-Password-12"
+        val client = FakeVehicleCloudClient().apply {
+            registrationResult = JSONObject()
+                .put("accessToken", "synthetic-registration-session-token")
+                .put("userId", "synthetic-registration-user")
+        }
+        val controller = controller(client)
+        awaitView(controller) { !it.busy }
+
+        controller.register(VehicleBrand.AIMA, TEST_PHONE, TEST_CODE, password)
+        val loggedIn = awaitView(controller) { it.loggedIn && !it.busy }
+
+        assertTrue(loggedIn.loggedIn)
+        assertEquals(1, client.registerCalls.get())
+        assertEquals(TEST_PHONE, client.lastRegisterPhone)
+        assertEquals(TEST_CODE, client.lastRegisterCode)
+        assertEquals(password, client.lastRegisterPassword)
+        assertEquals(1, client.vehicleCalls.get())
+        val storedSession = requireNotNull(sessions.read(VehicleBrand.AIMA))
+        assertEquals(TEST_PHONE, storedSession.getString("phone"))
+        assertEquals("synthetic-registration-session-token", storedSession.getString("accessToken"))
+        assertFalse(storedSession.has("password"))
+        assertTrue(cloudPreferences.all.values.filterIsInstance<String>().none { it.contains(password) })
+    }
+
+    @Test
+    fun registrationWithoutSessionShowsLoginPromptAndSavesNothing() = runBlocking {
+        val password = "Synthetic-Registration-Password-13"
+        val client = FakeVehicleCloudClient().apply { registrationResult = null }
+        val controller = controller(client)
+        awaitView(controller) { !it.busy }
+
+        controller.register(VehicleBrand.AIMA, TEST_PHONE, TEST_CODE, password)
+        val completed = awaitView(controller) { it.registrationCompleted && !it.busy }
+
+        assertFalse(completed.loggedIn)
+        assertEquals("注册成功，请获取登录验证码后登录", completed.message)
+        assertEquals(1, client.registerCalls.get())
+        assertEquals(0, client.vehicleCalls.get())
+        assertNull(sessions.read(VehicleBrand.AIMA))
+        assertTrue(cloudPreferences.all.values.filterIsInstance<String>().none { it.contains(password) })
+    }
+
+    @Test
+    fun registrationCaptchaCanBeRejectedAndThenContinueWithSamePassword() = runBlocking {
+        val password = "Synthetic-Registration-Password-14"
+        val challenge = CloudCaptchaChallenge("captcha/register.html", id = "synthetic-register-challenge")
+        val client = FakeVehicleCloudClient().apply {
+            challengeOnRegister = challenge
+            registrationResult = JSONObject().put("accessToken", "synthetic-register-after-captcha")
+        }
+        val controller = controller(client)
+        awaitView(controller) { !it.busy }
+
+        controller.register(VehicleBrand.AIMA, TEST_PHONE, TEST_CODE, password)
+        val pending = awaitView(controller) { !it.busy && it.captcha?.id == challenge.id }
+        assertFalse(pending.loggedIn)
+        assertEquals(1, client.registerCalls.get())
+
+        val rejectedCompletion = mutableListOf<Boolean>()
+        client.acceptCaptcha = false
+        controller.submitCaptcha(VehicleBrand.AIMA, captchaReply("synthetic-register-proof")) {
+            rejectedCompletion += it
+        }
+        val rejected = awaitView(controller) { !it.busy && it.error == "验证未通过，请重试" }
+        assertEquals(challenge.id, rejected.captcha?.id)
+        assertEquals(listOf(false), rejectedCompletion)
+        assertEquals(1, client.registerCalls.get())
+
+        val acceptedCompletion = mutableListOf<Boolean>()
+        client.acceptCaptcha = true
+        controller.submitCaptcha(VehicleBrand.AIMA, captchaReply("synthetic-register-proof")) {
+            acceptedCompletion += it
+        }
+        val loggedIn = awaitView(controller) { it.loggedIn && !it.busy && it.captcha == null }
+
+        assertTrue(loggedIn.loggedIn)
+        assertEquals(listOf(true), acceptedCompletion)
+        assertEquals(2, client.registerCalls.get())
+        assertEquals(TEST_PHONE, client.lastRegisterPhone)
+        assertEquals(TEST_CODE, client.lastRegisterCode)
+        assertEquals(password, client.lastRegisterPassword)
+        assertEquals(TEST_PHONE, sessions.read(VehicleBrand.AIMA)?.getString("phone"))
+        assertFalse(requireNotNull(sessions.read(VehicleBrand.AIMA)).has("password"))
+    }
+
+    @Test
+    fun failedRegistrationDoesNotPersistThePasswordOrSession() = runBlocking {
+        val password = "Synthetic-Registration-Password-15"
+        val client = FakeVehicleCloudClient().apply {
+            registerFailure = CloudFailure("测试注册失败")
+        }
+        val controller = controller(client)
+        awaitView(controller) { !it.busy }
+
+        controller.register(VehicleBrand.AIMA, TEST_PHONE, TEST_CODE, password)
+        val failed = awaitView(controller) { !it.busy && it.error == "测试注册失败" }
+
+        assertFalse(failed.loggedIn)
+        assertEquals(1, client.registerCalls.get())
+        assertEquals(0, client.vehicleCalls.get())
+        assertNull(sessions.read(VehicleBrand.AIMA))
+        assertTrue(cloudPreferences.all.values.filterIsInstance<String>().none { it.contains(password) })
+    }
+
+    @Test
     fun refreshUpdatesVehicleListAndLogoutRemovesSessionButKeepsSavedVehicleKey() = runBlocking {
         val credentials = standardCredentials()
         val client = FakeVehicleCloudClient(
@@ -297,7 +404,8 @@ class CloudAccountControllerTest {
         val controller = CloudAccountController(
             isolatedContext,
             mapOf(VehicleBrand.AIMA to aima, VehicleBrand.YADEA to yadea),
-        ) { _, _ -> }
+            saveCredentials = { _, _ -> },
+        )
         awaitAllBrandsIdle(controller)
 
         controller.sendCode(VehicleBrand.AIMA, TEST_PHONE)
@@ -355,19 +463,27 @@ class CloudAccountControllerTest {
         @Volatile var grants: List<CloudVehicleGrant> = emptyList(),
     ) : VehicleCloudClient {
         val sendCodeCalls = AtomicInteger()
+        val registrationCodeCalls = AtomicInteger()
         val loginCalls = AtomicInteger()
+        val registerCalls = AtomicInteger()
         val vehicleCalls = AtomicInteger()
         val smsDeliveryCalls = AtomicInteger()
         val captchaVerifyCalls = AtomicInteger()
         @Volatile var challengeOnSend: CloudCaptchaChallenge? = null
         @Volatile var challengeOnLogin: CloudCaptchaChallenge? = null
+        @Volatile var challengeOnRegister: CloudCaptchaChallenge? = null
         @Volatile var acceptCaptcha = true
         @Volatile var lastVerifiedChallenge: CloudCaptchaChallenge? = null
         @Volatile var lastVerifiedReply: CloudCaptchaReply? = null
         @Volatile var loginFailure: CloudFailure? = null
+        @Volatile var registerFailure: CloudFailure? = null
         @Volatile var vehicleFailure: CloudFailure? = null
         @Volatile var lastLoginPhone: String? = null
         @Volatile var lastLoginCode: String? = null
+        @Volatile var lastRegisterPhone: String? = null
+        @Volatile var lastRegisterCode: String? = null
+        @Volatile var lastRegisterPassword: String? = null
+        @Volatile var registrationResult: JSONObject? = JSONObject()
 
         override fun sendCode(phone: String) {
             sendCodeCalls.incrementAndGet()
@@ -385,6 +501,18 @@ class CloudAccountControllerTest {
             lastVerifiedReply = reply
             if (acceptCaptcha) captchaAccepted = true
             return acceptCaptcha
+        }
+
+        override fun register(phone: String, code: String, password: String): JSONObject? {
+            registerCalls.incrementAndGet()
+            lastRegisterPhone = phone
+            lastRegisterCode = code
+            lastRegisterPassword = password
+            registerFailure?.let { throw it }
+            val challenge = challengeOnRegister
+            if (challenge != null && !captchaAccepted) throw CloudCaptchaRequired(challenge)
+            captchaAccepted = false
+            return registrationResult?.let { JSONObject(it.toString()) }
         }
 
         override fun login(phone: String, code: String): JSONObject {

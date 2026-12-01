@@ -68,9 +68,19 @@ fun RideScreen(
     control: ControlSnapshot = ControlSnapshot(), onVehicleAction: (VehicleAction) -> Unit = {}, onImportKey: () -> Unit = {},
     onFeatureAction: (FeatureRequest) -> Unit = {},
     cloudContent: @Composable () -> Unit = {},
+    onCancelOperation: () -> Unit = {},
 ) {
     var page by rememberSaveable { mutableStateOf(Page.VEHICLES.name) }
     val current = Page.valueOf(page)
+    if(control.busy) androidx.compose.ui.window.Dialog(onDismissRequest={}) {
+        Surface(shape=MaterialTheme.shapes.large) {
+            Column(Modifier.padding(24.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
+                Text(control.message ?: "正在操作车辆")
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                TextButton(onClick=onCancelOperation) { Text("取消操作") }
+            }
+        }
+    }
     LaunchedEffect(current) { if (current != Page.SETTINGS) onCancelCalibration() }
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(messages) { messages.collect { snackbar.showSnackbar(it) } }
@@ -111,7 +121,7 @@ fun RideScreen(
             else Box(padded, contentAlignment = Alignment.TopCenter) {
                 val contentModifier = Modifier.widthIn(max = if (current == Page.VEHICLES) 1120.dp else 760.dp).fillMaxWidth()
                 when (current) {
-                    Page.VEHICLES -> VehiclePage(contentModifier, settings, vehicles, monitor, demo, busy, onAdd, onSelect, { removeTarget = it }, onMonitor, onOpenOfficial, onRecoverMonitor, onStartDemo, onEndDemo, onDemoSignal, onDemoAuto, onDemoLock,control,onVehicleAction,onImportKey,{ enabled -> onSettings { it.copy(automaticUnlock=enabled) } },onFeatureAction,cloudContent)
+                    Page.VEHICLES -> VehiclePage(contentModifier, settings, vehicles, monitor, demo, busy, onAdd, onSelect, { removeTarget = it }, onMonitor, onOpenOfficial, onRecoverMonitor, onStartDemo, onEndDemo, onDemoSignal, onDemoAuto, onDemoLock,control,onVehicleAction,onImportKey,{ enabled -> onSettings { it.copy(automaticPowerOn=enabled) } },onFeatureAction,cloudContent,{enabled->onSettings{it.copy(automaticUnlock=enabled,automaticPowerOn=if(enabled) false else it.automaticPowerOn)}})
                     Page.HISTORY -> HistoryPage(contentModifier, events, onClearHistory)
                     Page.SETTINGS -> SettingsPage(contentModifier, settings, monitor, calibrating, onSettings, onStartCalibration, onCancelCalibration, onFinishCalibration, onStartDemo = { onStartDemo(); page = Page.VEHICLES.name })
                 }
@@ -125,7 +135,7 @@ private fun VehiclePage(modifier: Modifier, settings: RideSettings, vehicles: Li
                         onAdd:()->Unit,onSelect:(AssociatedVehicle)->Unit,onRemove:(AssociatedVehicle)->Unit,onMonitor:(Boolean)->Unit,onOpenOfficial:()->Unit,onRecoverMonitor:()->Unit,
                         onStartDemo:()->Unit,onEndDemo:()->Unit,onDemoSignal:(Int)->Unit,onDemoAuto:(Boolean)->Unit,onDemoLock:()->Unit,
                         control:ControlSnapshot,onVehicleAction:(VehicleAction)->Unit,onImportKey:()->Unit,onAutomatic:(Boolean)->Unit,onFeatureAction:(FeatureRequest)->Unit,
-                        cloudContent: @Composable () -> Unit) {
+                        cloudContent: @Composable () -> Unit,onUnlockAutomatic:(Boolean)->Unit) {
     val selected = vehicles.firstOrNull { it.address==settings.selected }
     Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal=20.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
         if(selected == null && !demo.active) cloudContent()
@@ -145,14 +155,14 @@ private fun VehiclePage(modifier: Modifier, settings: RideSettings, vehicles: Li
                     OutlinedButton(onClick=onStartDemo,modifier=Modifier.fillMaxWidth().heightIn(min=52.dp).testTag("startDemo")){Text("体验演示")}
                 }
             }
-            InfoPanel(Icons.Outlined.Info,"车辆钥匙","登录官方账号可同步已绑定车辆和蓝牙钥匙，也可以关联车辆后手动导入钥匙。")
+            InfoPanel(Icons.Outlined.Info,"车辆钥匙","登录官方账号可首次绑定新车辆，或同步已有车辆和蓝牙钥匙。添加蓝牙车辆后，也可以离线配对或导入钥匙文件。")
             AssociatedVehicleList(vehicles,null,busy,onSelect,onRemove)
         } else {
             val currentControl = if(control.address == selected.address) control else ControlSnapshot(address=selected.address)
-            ResponsivePair(first={RealVehicleHero(selected,settings,monitor,currentControl)},second={RealVehicleControls(settings,monitor,busy,onMonitor,onOpenOfficial,onRecoverMonitor,currentControl,onVehicleAction,onImportKey,onAutomatic)})
+            ResponsivePair(first={RealVehicleHero(selected,settings,monitor,currentControl)},second={RealVehicleControls(settings,monitor,busy,onMonitor,onOpenOfficial,onRecoverMonitor,currentControl,onVehicleAction,onImportKey,onAutomatic,onUnlockAutomatic)})
             AssociatedVehicleList(vehicles,selected.address,busy,onSelect,onRemove)
             cloudContent()
-            InfoPanel(Icons.Outlined.VerifiedUser,"车辆钥匙","车辆钥匙和连接配置经加密后保存在此手机中。每次控车均重新连接车辆，按对应协议完成认证或连接确认，完成后断开连接。")
+            InfoPanel(Icons.Outlined.VerifiedUser,"车辆钥匙","车辆钥匙和连接配置经加密后保存在此手机中。开启后台监测后，会保留当前车辆的蓝牙连接并复用有效认证。连接恢复后重新认证。关闭监测或移除车辆时释放连接。")
             VehicleFeaturePanel(currentControl,busy,onFeatureAction)
         }
         Spacer(Modifier.height(12.dp))
@@ -235,13 +245,15 @@ private fun DemoControls(demo: DemoSnapshot,onSignal:(Int)->Unit,onAuto:(Boolean
 
 @Composable
 private fun RealVehicleHero(vehicle: AssociatedVehicle, settings: RideSettings, monitor: MonitorSnapshot,control:ControlSnapshot) {
+    val displayedLocked=control.locked
     Card(colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerHigh),shape=RoundedCornerShape(32.dp),modifier=Modifier.fillMaxWidth()) {
         Column(Modifier.padding(24.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
             Text(vehicle.name,style=MaterialTheme.typography.titleLarge)
-            VehicleIllustration(Modifier.fillMaxWidth().height(160.dp))
-            Text(when { monitor.running -> "蓝牙监测中"; settings.monitoring && monitor.error == null -> "等待车辆进入蓝牙范围"; settings.monitoring -> "监测暂不可用"; else -> "设备已关联" },style=MaterialTheme.typography.headlineSmall,modifier=Modifier.semantics{heading()})
-            Text(when(control.locked){true->"上次确认：已锁车";false->"上次确认：已解锁";null->"锁车状态未知"},style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            control.powered?.let { powered -> Text(if(powered) "上次确认：已上电" else "上次确认：已下电",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant) }
+            VehicleStateIllustration(displayedLocked,Modifier.fillMaxWidth().height(160.dp))
+            Text(if(control.powered == true) "上次确认：已上电" else when(displayedLocked){true->"上次确认：已锁车";false->"上次确认：已解锁";null->"车辆状态未知"},style=MaterialTheme.typography.titleLarge,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.semantics{heading()})
+            Text(when { control.connected -> "蓝牙已连接"; monitor.running -> "蓝牙监测中"; settings.monitoring && monitor.error == null -> "等待车辆信号"; settings.monitoring -> "监测暂不可用"; else -> "设备已关联" },style=MaterialTheme.typography.bodyMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
+            if(control.powered == false) Text("上次确认：已下电",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+            if(control.powered == true && control.locked == true) Text("防盗状态：已设防",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
             SignalIndicator(monitor.signal,monitor.proximity)
             val meters = monitor.signal?.let { settings.calibration()?.estimateMeters(it) }
             if (meters != null) Text(if (meters > 20) "估计距离：超过 20 米" else "估计距离：约 ${distanceText((meters*2).roundToInt().coerceAtLeast(1))}",style=MaterialTheme.typography.bodyMedium)
@@ -250,8 +262,25 @@ private fun RealVehicleHero(vehicle: AssociatedVehicle, settings: RideSettings, 
 }
 
 @Composable
+private fun VehicleStateIllustration(locked: Boolean?,modifier: Modifier) {
+    val accent=when(locked) {
+        true -> androidx.compose.ui.graphics.Color(0xFF1565C0)
+        false -> androidx.compose.ui.graphics.Color(0xFF168447)
+        null -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val symbol=when(locked) { true -> Icons.Outlined.Lock; false -> Icons.Outlined.LockOpen; null -> Icons.Outlined.HelpOutline }
+    val label=when(locked) { true -> "已锁车"; false -> "已解锁"; null -> "状态未知" }
+    Box(modifier.clip(RoundedCornerShape(24.dp)).background(accent.copy(alpha=0.10f)).padding(16.dp),contentAlignment=Alignment.Center) {
+        Icon(painterResource(R.drawable.vehicle_illustration),null,Modifier.fillMaxWidth(0.76f).height(116.dp).align(Alignment.CenterStart),tint=accent)
+        Surface(shape=if(locked == null) CircleShape else RoundedCornerShape(20.dp),color=accent,modifier=Modifier.size(80.dp).align(Alignment.BottomEnd)) {
+            Box(contentAlignment=Alignment.Center) { Icon(symbol,label,Modifier.size(48.dp),tint=if(locked == null) MaterialTheme.colorScheme.surface else androidx.compose.ui.graphics.Color.White) }
+        }
+    }
+}
+
+@Composable
 private fun RealVehicleControls(settings:RideSettings,monitor:MonitorSnapshot,busy:Boolean,onMonitor:(Boolean)->Unit,onOpenOfficial:()->Unit,onRecoverMonitor:()->Unit,
-                                control:ControlSnapshot,onAction:(VehicleAction)->Unit,onImportKey:()->Unit,onAutomatic:(Boolean)->Unit) {
+                                control:ControlSnapshot,onAction:(VehicleAction)->Unit,onImportKey:()->Unit,onAutomatic:(Boolean)->Unit,onUnlockAutomatic:(Boolean)->Unit) {
     Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
         Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(28.dp)) {
             Column(Modifier.padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -260,15 +289,15 @@ private fun RealVehicleControls(settings:RideSettings,monitor:MonitorSnapshot,bu
                 if(control.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 val enabled = control.hasKey && !control.busy && !busy
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    Button(onClick={onAction(VehicleAction.UNLOCK)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("解锁")}
-                    FilledTonalButton(onClick={onAction(VehicleAction.LOCK)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("锁车")}
+                    Button(onClick={onAction(VehicleAction.POWER_ON)},enabled=enabled && control.protocol?.supportsPowerControl != false,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("上电")}
+                    FilledTonalButton(onClick={onAction(VehicleAction.UNLOCK)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("解锁")}
                 }
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick={onAction(VehicleAction.FIND)},enabled=enabled && control.protocol?.supportsFind != false,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("鸣笛寻车")}
                     OutlinedButton(onClick={onAction(VehicleAction.REFRESH)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("读取状态")}
                 }
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick={onAction(VehicleAction.POWER_ON)},enabled=enabled && control.protocol?.supportsPowerControl != false,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("上电")}
+                    OutlinedButton(onClick={onAction(VehicleAction.LOCK)},enabled=enabled,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("锁车")}
                     OutlinedButton(onClick={onAction(VehicleAction.POWER_OFF)},enabled=enabled && control.protocol?.supportsPowerControl != false,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("下电")}
                 }
                 HorizontalDivider()
@@ -278,7 +307,8 @@ private fun RealVehicleControls(settings:RideSettings,monitor:MonitorSnapshot,bu
                     if (settings.monitoring) FilledTonalButton(onClick=onRecoverMonitor,enabled=!busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){Text("恢复监测")}
                 }
                 HorizontalDivider()
-                SwitchRow("感应解锁","确认接近后连接车辆并解锁",Icons.Outlined.Sensors,settings.automaticUnlock,onAutomatic,enabled=control.hasKey && !control.busy && !busy,tag="realAutoUnlock")
+                SwitchRow("感应上电","确认接近后连接车辆并上电",Icons.Outlined.Sensors,settings.automaticPowerOn,onAutomatic,enabled=control.hasKey && !control.busy && !busy,tag="realAutoPowerOn")
+                SwitchRow("感应解锁","开启后关闭感应上电",Icons.Outlined.LockOpen,settings.automaticUnlock,onUnlockAutomatic,enabled=control.hasKey && !control.busy && !busy,tag="realAutoUnlock")
                 if(!control.hasKey) Text("请登录官方账号同步车辆钥匙，或手动导入钥匙文件。",style=MaterialTheme.typography.bodyMedium)
                 OutlinedButton(onClick=onImportKey,enabled=!control.busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("importVehicleKey")){Text(if(control.hasKey)"更换车辆钥匙" else "导入车辆钥匙")}
                 TextButton(onClick=onOpenOfficial,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){Text(control.protocol?.brand?.let { "打开${it.officialAppName}" } ?: "打开官方应用");Spacer(Modifier.width(8.dp));Icon(Icons.AutoMirrored.Outlined.ArrowForward,null)}
@@ -291,7 +321,7 @@ private fun RealVehicleControls(settings:RideSettings,monitor:MonitorSnapshot,bu
 private fun SignalIndicator(signal:Int?,state:ProximityState) {
     val progress by animateFloatAsState(if(signal==null)0f else ((signal+100)/65f).coerceIn(0f,1f),label="signalStrength")
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
-        Text(proximityLabel(state,signal),style=MaterialTheme.typography.bodyMedium, modifier=Modifier.weight(1f).padding(end=8.dp))
+        Text(proximityLabel(state,signal),style=MaterialTheme.typography.bodyMedium,maxLines=1,overflow=TextOverflow.Ellipsis, modifier=Modifier.weight(1f).padding(end=8.dp))
         Text(signal?.let{"$it dBm"}?:"无信号",style=MaterialTheme.typography.labelMedium)
     }
     LinearProgressIndicator(progress={progress},modifier=Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(8.dp)))
@@ -331,7 +361,7 @@ private fun SettingsPage(modifier:Modifier,settings:RideSettings,monitor:Monitor
                     }
                     TextButton(onClick={onCancelCalibration();onChange{it.copy(enterRssi=it.proximity().enterRssi,calibrationRssi=null)}}){Text("改用信号灵敏度")}
                 } else {
-                    SliderSetting("灵敏度",-settings.enterRssi,45..85,1,{"-${it} dBm"}){v->onChange{it.copy(enterRssi=-v)}}
+                    SliderSetting("灵敏度",-settings.enterRssi,45..100,1,{"-${it} dBm"}){v->onChange{it.copy(enterRssi=-v)}}
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text("更近时触发",style=MaterialTheme.typography.labelSmall);Text("更远时触发",style=MaterialTheme.typography.labelSmall)}
                 }
                 Text("在距车辆约 1 米处，以日常携带手机的方式保持静止，进行校准后即可按米调节感应距离。",style=MaterialTheme.typography.bodyMedium)
@@ -347,17 +377,34 @@ private fun SettingsPage(modifier:Modifier,settings:RideSettings,monitor:Monitor
                     if (!monitor.running) Text("请先在车辆页面开启后台感应监测并接近车辆。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 HorizontalDivider()
-                Text("连续接近时间",style=MaterialTheme.typography.titleMedium)
-                SliderSetting("持续时间",settings.dwellSeconds,1..5,1,{"$it 秒"}){v->onChange{it.copy(dwellSeconds=v)}}
+                Text("自动感应操作",style=MaterialTheme.typography.titleMedium)
+                SwitchRow("感应上电","蓝牙信号达到阈值后自动上电",Icons.Outlined.PowerSettingsNew,settings.automaticPowerOn,{enabled->onChange{it.copy(automaticPowerOn=enabled,automaticUnlock=if(enabled) false else it.automaticUnlock)}})
+                SwitchRow("感应解锁","与感应上电互斥",Icons.Outlined.LockOpen,settings.automaticUnlock,{enabled->onChange{it.copy(automaticUnlock=enabled,automaticPowerOn=if(enabled) false else it.automaticPowerOn)}})
+                SliderSetting("失败后重试次数",settings.automaticRetries,0..5,1,{"$it 次"}){v->onChange{it.copy(automaticRetries=v)}}
+                SliderSetting("重试间隔",settings.automaticRetrySeconds,1..10,1,{"$it 秒"}){v->onChange{it.copy(automaticRetrySeconds=v)}}
                 HorizontalDivider()
-                Text("再次解锁的最短间隔",style=MaterialTheme.typography.titleMedium)
+                Text("主动扫描",style=MaterialTheme.typography.titleMedium)
+                SliderSetting("主动扫描触发阈值",settings.activeScanTriggerRssi,-120..0,1,{"$it dBm"}){v->onChange{it.copy(activeScanTriggerRssi=v)}}
+                SliderSetting("主动扫描间隔",settings.activeScanIntervalSeconds,1..30,1,{"$it 秒"}){v->onChange{it.copy(activeScanIntervalSeconds=v)}}
+                SliderSetting("每轮主动扫描次数",settings.activeScanCount,1..20,1,{"$it 次"}){v->onChange{it.copy(activeScanCount=v)}}
+                Text("系统唤醒后，信号达到主动扫描触发阈值时开始定时扫描。任意一次新信号达到感应灵敏度，即执行所选的感应操作。上电与解锁共用这些设置。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                HorizontalDivider()
+                Text("再次感应操作的最短间隔",style=MaterialTheme.typography.titleMedium)
                 SliderSetting("间隔",settings.cooldownSeconds,15..120,15,{"$it 秒"}){v->onChange{it.copy(cooldownSeconds=v)}}
                 Text("设置保存后立即生效。距离为蓝牙信号估算值，会随障碍物和手机位置变化。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 FilledTonalButton(onClick=onStartDemo,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){Text("试用感应设置")}
             }
         }
+        SectionTitle("桌面快捷方式")
+        Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(28.dp)) {
+            Column(Modifier.padding(20.dp)) {
+                SwitchRow("快捷方式已上电时鸣笛找车","使用快捷方式时，若车辆已上电，则鸣笛找车一次",Icons.Outlined.VolumeUp,settings.shortcutFindWhenPowered,{enabled->onChange{it.copy(shortcutFindWhenPowered=enabled)}})
+            }
+        }
         SectionTitle("后台与电池")
         InfoPanel(Icons.Outlined.BluetoothSearching,"系统低功耗监测","Android 系统在车辆进入蓝牙范围时唤醒应用。离开范围后停止应用扫描。手机重启并首次解锁后恢复设置，无需保持应用界面开启。若在系统设置中强行停止应用，需要重新打开应用。")
+        SectionTitle("应用数据备份")
+        InfoPanel(Icons.Outlined.VerifiedUser,"车辆钥匙与设置","支持 Android 系统加密备份、换机迁移和 Root 工具备份。完整备份需包含应用私有目录中的加密密钥、车辆钥匙、账号状态及设置。恢复后可重新关联蓝牙车辆。请加密保存备份文件。")
         SectionTitle("外观")
         Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(28.dp)) {
             Column(Modifier.padding(20.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {

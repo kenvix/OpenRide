@@ -14,8 +14,22 @@ import java.util.concurrent.TimeoutException
 
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
-internal class GattVehicleTransport(private val context: Context, private val address: String, private val protocol: VehicleProtocol = VehicleProtocol.V1) : VehicleTransport {
+internal class GattVehicleTransport(private val context: Context, private val address: String, private val protocol: VehicleProtocol = VehicleProtocol.V1,
+    private val autoConnect: Boolean = false, private val onConnectionChanged: (Boolean) -> Unit = {}) : VehicleTransport {
+    @Volatile private var cancelled=false
+    private fun checkActive() { check(!cancelled && !Thread.currentThread().isInterrupted) { "Vehicle operation cancelled" } }
+    companion object {
+        private val active=java.util.concurrent.CopyOnWriteArraySet<GattVehicleTransport>()
+        fun cancelActive() { active.forEach { it.cancelled=true; it.close() } }
+    }
     @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile var isConnected=false; private set
+    @Volatile var generation=0L; private set
+    @Volatile var keepConnected=false
+    @Volatile private var ready=false
+    val isCancelled get() = cancelled
+    @Volatile private var rssiRequest: CompletableFuture<Int>? = null
+    fun release() { active.remove(this) }
     private var writer: BluetoothGattCharacteristic? = null
     @Volatile private var reader: BluetoothGattCharacteristic? = null
     @Volatile private var mtu = 23
@@ -31,10 +45,21 @@ internal class GattVehicleTransport(private val context: Context, private val ad
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if(gatt !== g) return
             if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                isConnected=false; ready=false; generation++; onConnectionChanged(false)
                 val error = IllegalStateException("车辆蓝牙连接已断开（$status）")
                 operation?.second?.completeExceptionally(error)
+                rssiRequest?.completeExceptionally(error)
                 indications.offer(Result.failure(error))
-            } else if(newState == BluetoothProfile.STATE_CONNECTED) complete(Operation.CONNECT,status)
+                if(keepConnected && !cancelled) runCatching { g.connect() }
+            } else if(newState == BluetoothProfile.STATE_CONNECTED) {
+                isConnected=true; generation++; onConnectionChanged(true)
+                complete(Operation.CONNECT,status)
+            }
+        }
+        override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
+            if(gatt !== g) return
+            if(status == BluetoothGatt.GATT_SUCCESS) rssiRequest?.complete(rssi)
+            else rssiRequest?.completeExceptionally(IllegalStateException("无法读取车辆信号（$status）"))
         }
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { if(gatt === g) complete(Operation.SERVICES,status) }
         override fun onMtuChanged(g: BluetoothGatt, value: Int, status: Int) {
@@ -71,7 +96,8 @@ internal class GattVehicleTransport(private val context: Context, private val ad
     }
 
     private fun complete(kind: Operation, status: Int) { operation?.takeIf { it.first == kind }?.second?.complete(status) }
-    private fun await(kind: Operation, start: () -> Boolean, timeoutMs: Long = 12000) {
+    private fun await(kind: Operation, start: () -> Boolean, timeoutMs: Long = 5000) {
+        checkActive()
         val future = CompletableFuture<Int>()
         operation = kind to future
         try {
@@ -81,15 +107,29 @@ internal class GattVehicleTransport(private val context: Context, private val ad
     }
 
     override fun connect() {
+        checkActive()
         check(context.bluetoothPermissionsGranted()) { "请授予附近设备权限" }
-        close(); indications.clear(); mtu = 23
+        active.add(this)
+        indications.clear()
+        checkActive()
+        if(ready && isConnected) {
+            if(standard || yadea) selectChannel(0)
+            return
+        }
         val device = context.adapter()?.getRemoteDevice(address) ?: error("无法获取车辆蓝牙设备")
         try {
-            await(Operation.CONNECT,{
-                gatt = device.connectGatt(context,false,callback,BluetoothDevice.TRANSPORT_LE)
-                gatt != null
+            if(gatt == null) {
+                mtu=23
+                await(Operation.CONNECT,{
+                    gatt = device.connectGatt(context,autoConnect,callback,BluetoothDevice.TRANSPORT_LE)
+                    gatt != null
+                })
+            } else if(!isConnected) await(Operation.CONNECT,{
+                if(isConnected) { complete(Operation.CONNECT,BluetoothGatt.GATT_SUCCESS); true }
+                else checkNotNull(gatt).connect()
             })
             val connected = checkNotNull(gatt)
+            channels.clear(); writers.clear()
             await(Operation.SERVICES,{ connected.discoverServices() })
             val subscriptions: List<BluetoothGattCharacteristic>
             if(yadea) {
@@ -118,6 +158,10 @@ internal class GattVehicleTransport(private val context: Context, private val ad
                 }
                 check(services.size == 1) { "未找到兼容的车辆服务，请检查车辆协议类型" }
                 (0..2).forEach { channel -> channels[channel] = checkNotNull(services.single().getCharacteristic(standardUuid(channel))) }
+                services.single().getCharacteristic(standardUuid(4))?.takeIf {
+                    it.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 &&
+                        it.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")) != null
+                }?.let { channels[4]=it }
                 val audioWrite = connected.services.flatMap { it.characteristics }.singleOrNull { it.uuid == UUID.fromString("00007001-0000-1000-8000-00805f9b34fb") }
                 val audioRead = connected.services.flatMap { it.characteristics }.singleOrNull { it.uuid == UUID.fromString("00007002-0000-1000-8000-00805f9b34fb") }
                 if(audioWrite != null && audioRead != null) { channels[3]=audioRead; writers[3]=audioWrite }
@@ -145,10 +189,12 @@ internal class GattVehicleTransport(private val context: Context, private val ad
                 })
             }
             await(Operation.MTU,{ connected.requestMtu(517) })
+            ready=true
         } catch(error: Exception) { close(); throw error }
     }
 
     override fun write(packet: ByteArray) {
+        checkActive()
         val connected = checkNotNull(gatt) { "车辆尚未连接" }
         val characteristic = checkNotNull(writer)
         val writeType = if(characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
@@ -183,8 +229,22 @@ internal class GattVehicleTransport(private val context: Context, private val ad
     }
     override fun discardResponses() { indications.clear() }
 
+    @Synchronized fun readConnectedRssi(): Int? {
+        if(!isConnected || cancelled) return null
+        val connected=gatt ?: return null
+        val request=CompletableFuture<Int>()
+        rssiRequest=request
+        return try {
+            if(!connected.readRemoteRssi()) null else request.get(1000,TimeUnit.MILLISECONDS).takeIf { it in -127..-1 }
+        } catch(_: Exception) { null }
+        finally { if(rssiRequest === request) rssiRequest=null }
+    }
+
     override fun close() {
+        active.remove(this)
         val previous = gatt
+        ready=false; isConnected=false; onConnectionChanged(false)
+        rssiRequest?.completeExceptionally(IllegalStateException("车辆会话已结束")); rssiRequest=null
         gatt = null; reader = null; writer = null
         channels.clear()
         writers.clear()

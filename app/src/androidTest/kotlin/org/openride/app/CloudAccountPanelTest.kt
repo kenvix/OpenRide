@@ -52,6 +52,47 @@ class CloudAccountPanelTest {
     }
 
     @Test
+    fun registrationToggleShowsPasswordClearsInputsAndDispatchesSeparateCallbacks() {
+        val sends = mutableListOf<String>()
+        val logins = mutableListOf<Pair<String, String>>()
+        val registrations = mutableListOf<Triple<String, String, String>>()
+        setLoginDialog(
+            onSendCode = { sends += "login:$it" },
+            onLogin = { phone, code -> logins += phone to code },
+            onSendRegistrationCode = { sends += "register:$it" },
+            onRegister = { phone, code, password -> registrations += Triple(phone, code, password) },
+        )
+
+        compose.onNodeWithTag("cloudPhone").performTextInput(testPhone)
+        compose.onNodeWithTag("cloudCode").performTextInput("135790")
+        compose.onNodeWithTag("cloudSendCode").performClick()
+
+        compose.onNodeWithTag("cloudRegister").performClick()
+        compose.onNodeWithTag("cloudPassword").assertExists()
+        compose.onNodeWithTag("cloudSubmit").assertIsNotEnabled()
+        compose.onNodeWithTag("cloudPassword").performTextInput("Synthetic-Cloud-Password-12")
+        compose.onNodeWithTag("cloudSubmit").assertIsNotEnabled()
+        compose.onNodeWithTag("cloudCode").performTextInput("246810")
+        compose.onNodeWithTag("cloudSendCode").performClick()
+        compose.onNodeWithTag("cloudSubmit").assertIsEnabled().performClick()
+
+        compose.onNodeWithTag("cloudRegister").performClick()
+        compose.onNodeWithTag("cloudPassword").assertDoesNotExist()
+        compose.onNodeWithTag("cloudSubmit").assertIsNotEnabled()
+        compose.onNodeWithTag("cloudCode").performTextInput("987654")
+        compose.onNodeWithTag("cloudSubmit").assertIsEnabled().performClick()
+
+        compose.runOnIdle {
+            assertEquals(listOf("login:$testPhone", "register:$testPhone"), sends)
+            assertEquals(
+                listOf(Triple(testPhone, "246810", "Synthetic-Cloud-Password-12")),
+                registrations,
+            )
+            assertEquals(listOf(testPhone to "987654"), logins)
+        }
+    }
+
+    @Test
     fun sentCodeDisablesResendForSixtySeconds() {
         val account = mutableStateOf(CloudAccountView(codeSentAt = System.currentTimeMillis()))
         compose.setContent {
@@ -229,6 +270,8 @@ class CloudAccountPanelTest {
         enabled: Boolean = true,
         onSendCode: (String) -> Unit = {},
         onLogin: (String, String) -> Unit = { _, _ -> },
+        onSendRegistrationCode: (String) -> Unit = {},
+        onRegister: (String, String, String) -> Unit = { _, _, _ -> },
     ) {
         compose.setContent {
             MaterialTheme {
@@ -239,6 +282,8 @@ class CloudAccountPanelTest {
                     onDismiss = {},
                     onSendCode = onSendCode,
                     onLogin = onLogin,
+                    onSendRegistrationCode = onSendRegistrationCode,
+                    onRegister = onRegister,
                 )
             }
         }

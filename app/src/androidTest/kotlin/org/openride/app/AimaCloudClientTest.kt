@@ -77,6 +77,63 @@ class AimaCloudClientTest {
     }
 
     @Test
+    fun registrationSmsUsesTypeOneAndLoginSmsKeepsTypeTwo() {
+        val phone = "13800138000"
+        val http = RecordingCloudHttp(ok(JSONObject()), ok(JSONObject()))
+        val client = AimaCloudClient(http)
+
+        client.sendRegistrationCode(phone)
+        client.sendCode(phone)
+
+        assertEquals(2, http.requests.size)
+        assertEquals("/user/appUser/sendSmsCode", path(http.requests[0]))
+        assertEquals("/user/appUser/sendSmsCode", path(http.requests[1]))
+        assertEquals(phone, objectBody(http.requests[0]).getString("mobile"))
+        assertEquals("1", objectBody(http.requests[0]).getString("type"))
+        assertEquals(phone, objectBody(http.requests[1]).getString("mobile"))
+        assertEquals("2", objectBody(http.requests[1]).getString("type"))
+        http.requests.forEach { assertSignedBody(it, "/user/appUser/sendSmsCode", setOf("mobile", "type")) }
+    }
+
+    @Test
+    fun registrationPostsUppercaseUtf8Md5AndReturnsNoSessionOnSuccess() {
+        val http = RecordingCloudHttp(ok(JSONObject()))
+        val client = AimaCloudClient(http)
+
+        val session = client.register("13800138000", "246810", "123456789")
+
+        assertNull(session)
+        val request = http.requests.single()
+        assertEquals("/user/appUser/registration", path(request))
+        assertSignedBody(request, "/user/appUser/registration", setOf("mobile", "smsCode", "password"))
+        val body = objectBody(request)
+        assertEquals("13800138000", body.getString("mobile"))
+        assertEquals("246810", body.getString("smsCode"))
+        assertEquals("25F9E794323B453885F5181F1B624D0B", body.getString("password"))
+        assertTrue(body.getString("password").matches(Regex("[0-9A-F]{32}")))
+        assertFalse(body.toString().contains("123456789"))
+    }
+
+    @Test
+    fun registrationRejectsBusinessFailureAndExplicitFalseResult() {
+        val falseResponse = AimaCloudClient(RecordingCloudHttp(ok(false)))
+        val falseFailure = expectFailure<CloudFailure> {
+            falseResponse.register("13800138000", "246810", "Synthetic-Password-12")
+        }
+        assertEquals("注册未完成，请检查验证码后重试", falseFailure.message)
+
+        val serviceResponse = AimaCloudClient(
+            RecordingCloudHttp(
+                CloudHttpReply(200, JSONObject().put("code", 422).put("message", "registration rejected")),
+            ),
+        )
+        val serviceFailure = expectFailure<CloudFailure> {
+            serviceResponse.register("13800138000", "246810", "Synthetic-Password-12")
+        }
+        assertEquals("registration rejected", serviceFailure.message)
+    }
+
+    @Test
     fun loginExtractsSessionAndVehicleListUsesBearerAndUuidHeaders() {
         val uuid = "device-uuid-returned-by-login"
         val token = "opaque-access-token-for-test"

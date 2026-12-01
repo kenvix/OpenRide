@@ -1,50 +1,28 @@
 package org.openride.app
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
 import org.json.JSONObject
 import org.openride.core.AimaProtocol
 import org.openride.core.VehicleCredentials
 import org.openride.core.VehicleProtocol
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 internal class VehicleKeyStore(context: Context) {
     private val preferences = context.getSharedPreferences("vehicle_keys",Context.MODE_PRIVATE)
-    private val alias = "org.openride.vehicle.keys"
-    private fun key(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(alias,null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder(alias,KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-            generateKey()
-        }
-    }
+    private val cipher=BackupCompatibleCipher(context,"vehicle_keys","org.openride.vehicle.keys")
     fun has(address: String): Boolean = preferences.contains(address.uppercase())
     fun read(address: String): VehicleCredentials? {
         val encoded = preferences.getString(address.uppercase(),null) ?: return null
-        val bytes = Base64.decode(encoded,Base64.NO_WRAP)
-        require(bytes.size > 28)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE,key(),GCMParameterSpec(128,bytes.copyOf(12)))
-        cipher.updateAAD(address.uppercase().toByteArray())
-        return parse(cipher.doFinal(bytes.copyOfRange(12,bytes.size)).toString(Charsets.UTF_8),address)
+        val credentials=parse(cipher.decrypt(encoded,address.uppercase()),address)
+        if(!encoded.startsWith("v2:")) save(address,credentials)
+        return credentials
     }
     fun import(address: String, json: String) {
         val credentials = parse(json,address)
         val clean = JSONObject().put("protocol",credentials.protocol.name).put("userId",credentials.userId)
             .put("bluetoothKey",credentials.bluetoothKey).put("bluetoothMac",address.uppercase())
             .put("k0",credentials.k0).put("k1",credentials.k1).put("bindingType",credentials.bindingType).toString()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE,key()); cipher.updateAAD(address.uppercase().toByteArray())
-        val bytes = cipher.iv + cipher.doFinal(clean.toByteArray())
-        check(preferences.edit().putString(address.uppercase(),Base64.encodeToString(bytes,Base64.NO_WRAP)).commit()) { "无法保存车辆钥匙" }
+        val encrypted=cipher.encrypt(clean,address.uppercase())
+        check(preferences.edit().putString(address.uppercase(),encrypted).commit()) { "无法保存车辆钥匙" }
     }
     private fun parse(json: String, address: String): VehicleCredentials {
         require(json.length in 1..8192) { "车辆钥匙文件过大" }
@@ -74,8 +52,24 @@ internal class VehicleKeyStore(context: Context) {
             .put("userId",credentials.userId).put("bluetoothKey",credentials.bluetoothKey).put("k0",credentials.k0).put("k1",credentials.k1)
             .put("bindingType",credentials.bindingType).toString())
     }
+    fun export(address: String, name: String): String {
+        val credentials=read(address) ?: error("当前车辆尚未保存钥匙")
+        return JSONObject().put("formatVersion",1).put("vehicleName",name)
+            .put("bluetoothMac",address.uppercase()).put("protocol",credentials.protocol.name)
+            .put("userId",credentials.userId).put("bluetoothKey",credentials.bluetoothKey)
+            .put("k0",credentials.k0).put("k1",credentials.k1).put("bindingType",credentials.bindingType).toString(2)
+    }
+    fun addresses(): List<String> = preferences.all.keys.filter { cloudMac(it) == it }.sorted()
+    fun migrateLegacy(): Int {
+        val saved=preferences.all
+        return addresses().filter { (saved[it] as? String)?.startsWith("v2:") != true }
+            .count { runCatching { read(it) }.isFailure }
+    }
     fun remove(address: String) { check(preferences.edit().remove(address.uppercase()).remove("attempted_${address.uppercase()}").remove("last_${address.uppercase()}").commit()) }
     fun attempted(address: String) = preferences.getBoolean("attempted_${address.uppercase()}",false)
+    fun resetAutomaticAttempt(address: String) {
+        check(preferences.edit().putBoolean("attempted_${address.uppercase()}",false).remove("last_${address.uppercase()}").commit())
+    }
     fun setAttempted(address: String, value: Boolean) {
         check(preferences.edit().putBoolean("attempted_${address.uppercase()}",value).commit())
     }

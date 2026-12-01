@@ -115,6 +115,8 @@ private class StandardFakeTransport(
     private val rejectControlCommand: Int? = null,
     private val rejectedControlCode: Int = 1,
     private val controlReplyCorruption: StandardReplyCorruption? = null,
+    private val initialOwnerVerificationReply: ByteArray = byteArrayOf(0),
+    private val iotConfigurationReply: ByteArray = byteArrayOf(0),
     private val readLimit: Int = Int.MAX_VALUE,
 ) : VehicleTransport {
     private var ownerKey = ownerKey?.copyOf()
@@ -125,6 +127,8 @@ private class StandardFakeTransport(
     private var pending = byteArrayOf()
     private var resetSeen = false
     private var connected = false
+    var connectCalls = 0
+        private set
     var closed = false
         private set
     var guard = initialGuard
@@ -148,12 +152,13 @@ private class StandardFakeTransport(
 
     override fun connect() {
         check(!closed)
+        connectCalls++
         connected = true
     }
 
     override fun selectChannel(channel: Int) {
         check(connected)
-        require(channel in 0..2)
+        require(channel in 0..4)
         this.channel = channel
         selectedChannels += channel
     }
@@ -179,11 +184,28 @@ private class StandardFakeTransport(
             channel == 0 && request.command == 3 -> handleOwnerAuth(message)
             channel == 0 && request.command == 1 && enrollment -> handleBind(message)
             channel == 0 && request.command == 2 && enrollment -> handleBindConfirmation(message)
+            channel == 0 && (request.command == 6 || request.command == 22) -> handleInitialOwnerVerification(message)
+            channel == 4 && request.command == 13 -> handleIotConfiguration(message)
             channel == 2 && request.command == 8 -> handleGuardQuery(message)
             channel == 2 && request.command == 2 -> handlePowerQuery(message)
             channel == 1 -> handleControl(message)
             else -> error("Unexpected vehicle request on channel $channel: command ${request.command}")
         }
+    }
+
+    private fun handleInitialOwnerVerification(message: StandardObservedMessage) {
+        check(enrollment && message.channel == 0 && !message.encrypted)
+        when (message.command) {
+            6 -> check(message.data.isEmpty())
+            22 -> check(message.data.contentEquals(byteArrayOf(0)))
+            else -> error("Unexpected initial-owner command ${message.command}")
+        }
+        respond(message.command or 0x80, initialOwnerVerificationReply, null)
+    }
+
+    private fun handleIotConfiguration(message: StandardObservedMessage) {
+        check(enrollment && message.channel == 4 && message.command == 13 && !message.encrypted)
+        respond(message.command or 0x80, iotConfigurationReply, null)
     }
 
     private fun handleReset(message: StandardObservedMessage) {
@@ -370,6 +392,123 @@ fun runStandardProtocolChecks() {
             standardExpectFailure { StandardFrames().append(byteArrayOf()) }
             standardExpectFailure { StandardFrames().append(byteArrayOf(0, 1)) }
         },
+        "initial owner verification uses the profile-specific command and body" to {
+            val profiles = listOf(
+                Triple(AimaProtocol.STANDARD, 6, byteArrayOf()),
+                Triple(AimaProtocol.STANDARD_2_1, 22, byteArrayOf(0)),
+            )
+            for ((protocol, expectedCommand, expectedData) in profiles) {
+                val credentials = VehicleCredentials(protocol, k0 = "102132435465768798a9bacbdcedfe0f")
+                val transport = StandardFakeTransport(enrollment = true)
+                val stages = mutableListOf<Int>()
+                val driver = AimaStandardVehicleDriver(credentials, transport, allowEnrollment = true, timeoutMs = 250)
+                driver.prepareInitialOwner(onStage = { stages.add(it) })
+                val request = transport.observed.single()
+                check(request.channel == 0 && request.command == expectedCommand && !request.encrypted)
+                standardAssertBytes(expectedData, request.data)
+                check(transport.selectedChannels == listOf(0))
+                check(transport.connectCalls == 1)
+                check(stages == listOf(1, 2))
+                driver.close()
+            }
+        },
+        "IoT owner setup sends channel-four command 13 with ordered length-prefixed fields" to {
+            val transport = StandardFakeTransport(enrollment = true)
+            val driver = AimaStandardVehicleDriver(VehicleCredentials(AimaProtocol.STANDARD,
+                k0 = "102132435465768798a9bacbdcedfe0f"), transport,
+                allowEnrollment = true, timeoutMs = 250)
+            val stages = mutableListOf<Int>()
+            driver.prepareInitialOwner("AB", "CDE", "A1B2C3D4") { stages.add(it) }
+            check(transport.selectedChannels == listOf(4, 0))
+            check(transport.observed.size == 2)
+            val iot = transport.observed[0]
+            check(iot.channel == 4 && iot.command == 13 && !iot.encrypted)
+            standardAssertBytes(standardHex("0241420343444504A1B2C3D4"), iot.data)
+            val physicalVerification = transport.observed[1]
+            check(physicalVerification.channel == 0 && physicalVerification.command == 6 && !physicalVerification.encrypted)
+            check(physicalVerification.data.isEmpty())
+            check(stages == listOf(0, 1, 2))
+            driver.close()
+        },
+        "skipping physical owner verification keeps IoT setup and completes K0 enrollment" to {
+            val factoryKey = standardHex("102132435465768798A9BACBDCEDFE0F")
+            for (protocol in listOf(AimaProtocol.STANDARD, AimaProtocol.STANDARD_2_1)) {
+                val credentials = VehicleCredentials(protocol, k0 = standardHex(factoryKey).lowercase())
+                val transport = StandardFakeTransport(enrollment = true, factoryKey = factoryKey)
+                var established: VehicleCredentials? = null
+                val stages = mutableListOf<Int>()
+                val driver = AimaStandardVehicleDriver(credentials, transport, allowEnrollment = true,
+                    onKeyEstablished = { established = it }, timeoutMs = 500)
+
+                driver.prepareInitialOwner("AB", "CDE", "A1B2C3D4", verifyPhysicalOwner = false) {
+                    stages.add(it)
+                }
+                check(stages == listOf(0, 2))
+                check(transport.observed.size == 1)
+                check(transport.observed.single().let { it.channel == 4 && it.command == 13 && !it.encrypted })
+                standardAssertBytes(standardHex("0241420343444504A1B2C3D4"), transport.observed.single().data)
+                check(transport.observed.none { it.channel == 0 && it.command in listOf(6, 22) })
+
+                driver.authenticate()
+                check(driver.isAuthorized)
+                val bind = transport.observed.single { it.channel == 0 && it.command == 1 }
+                check(!bind.encrypted && bind.data.size == 48)
+                val confirmation = transport.observed.single { it.channel == 0 && it.command == 2 }
+                check(confirmation.encrypted && confirmation.data.contentEquals(byteArrayOf(0)))
+                check(transport.observed.none { it.channel == 0 && it.command in listOf(6, 22) })
+
+                val phoneRandom = bind.data.copyOfRange(0, 16)
+                val bikeRandom = standardHex("A0A1A2A3A4A5A6A7A8A9AAABACADAEAF")
+                val expectedOwnerKey = StandardTestOracle.sha256(phoneRandom + bikeRandom + factoryKey).copyOf(16)
+                standardAssertBytes(expectedOwnerKey, standardHex(checkNotNull(established?.k1)))
+                driver.close()
+            }
+        },
+        "skipping physical owner verification does not skip K0 proof validation" to {
+            val factoryKey = standardHex("102132435465768798A9BACBDCEDFE0F")
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k0 = standardHex(factoryKey).lowercase())
+            val transport = StandardFakeTransport(enrollment = true, factoryKey = factoryKey, corruptFactoryProof = true)
+            val driver = AimaStandardVehicleDriver(credentials, transport, allowEnrollment = true, timeoutMs = 500)
+            driver.prepareInitialOwner("AB", "CDE", "A1B2C3D4", verifyPhysicalOwner = false)
+            standardExpectFailure { driver.authenticate() }
+            check(!driver.isAuthorized && transport.closed)
+            check(transport.observed.any { it.channel == 0 && it.command == 1 })
+            check(transport.observed.none { it.channel == 0 && it.command == 2 })
+        },
+        "initial owner verification rejects nonzero and empty acknowledgements" to {
+            for (acknowledgement in listOf(byteArrayOf(1), byteArrayOf())) {
+                val transport = StandardFakeTransport(enrollment = true,
+                    initialOwnerVerificationReply = acknowledgement)
+                val driver = AimaStandardVehicleDriver(VehicleCredentials(AimaProtocol.STANDARD,
+                    k0 = "102132435465768798a9bacbdcedfe0f"), transport,
+                    allowEnrollment = true, timeoutMs = 250)
+                standardExpectFailure { driver.prepareInitialOwner() }
+                check(transport.observed.single().let { it.channel == 0 && it.command == 6 && it.data.isEmpty() })
+                driver.close()
+            }
+        },
+        "IoT configuration rejects nonzero and empty acknowledgements before owner verification" to {
+            for (acknowledgement in listOf(byteArrayOf(1), byteArrayOf())) {
+                val transport = StandardFakeTransport(enrollment = true, iotConfigurationReply = acknowledgement)
+                val driver = AimaStandardVehicleDriver(VehicleCredentials(AimaProtocol.STANDARD,
+                    k0 = "102132435465768798a9bacbdcedfe0f"), transport,
+                    allowEnrollment = true, timeoutMs = 250)
+                standardExpectFailure { driver.prepareInitialOwner("AB", "CDE", "A1B2C3D4") }
+                check(transport.observed.single().let { it.channel == 4 && it.command == 13 })
+                check(transport.observed.none { it.channel == 0 && it.command == 6 })
+                driver.close()
+            }
+        },
+        "known K1 skips initial owner verification without connecting" to {
+            val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
+            val transport = StandardFakeTransport(enrollment = false, ownerKey = ownerKey)
+            val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
+            val driver = AimaStandardVehicleDriver(credentials, transport, allowEnrollment = true, timeoutMs = 250)
+            driver.prepareInitialOwner()
+            check(transport.connectCalls == 0)
+            check(transport.selectedChannels.isEmpty() && transport.observed.isEmpty())
+            driver.close()
+        },
         "K1 resume validates reset proof, auth nonce, queries, and control mappings" to {
             val ownerKey = standardHex("00112233445566778899AABBCCDDEEFF")
             val credentials = VehicleCredentials(AimaProtocol.STANDARD, k1 = standardHex(ownerKey).lowercase())
@@ -458,7 +597,7 @@ fun runStandardProtocolChecks() {
                 onKeyEstablished = { established = it }, timeoutMs = 500)
             driver.authenticate()
             check(driver.isAuthorized && !transport.closed)
-            check(driver.isLocked == null && driver.isPowered == null)
+            check(driver.isLocked == null && driver.isPowered == false)
             val bind = transport.observed.single { it.channel == 0 && it.command == 1 }
             val phoneRandom = bind.data.copyOfRange(0, 16)
             val bikeRandom = standardHex("A0A1A2A3A4A5A6A7A8A9AAABACADAEAF")

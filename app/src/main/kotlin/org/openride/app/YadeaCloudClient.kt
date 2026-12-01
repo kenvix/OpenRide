@@ -15,6 +15,38 @@ internal class YadeaCloudClient(private val deviceId: String, private val http: 
     private var captchaAccepted=false
     private var activeCaptcha: CloudCaptchaChallenge? = null
 
+    override fun prepareBinding(session: JSONObject, code: String): CloudBindingPlan {
+        val address=cloudMac(code) ?: throw CloudFailure("请输入车辆蓝牙地址，例如 AA:BB:CC:DD:EE:FF")
+        bindingUserId(session)
+        val result=request("userBike/queryBikeInfoByMac",JSONObject().put("macs",JSONArray().put(address)),session) as? JSONArray
+            ?: throw CloudFailure("车辆查询响应不完整")
+        val matches=(0 until result.length()).mapNotNull { result.optJSONObject(it) }
+            .filter { cloudMac(it.optString("mac")) == address }
+        if(matches.size != 1) throw CloudFailure("未查询到唯一匹配的车辆，请检查蓝牙地址")
+        val vehicle=matches.single()
+        if(!vehicle.has("bindFlag") || vehicle.optInt("bindFlag",-1) != 0)
+            throw CloudFailure("该车辆暂不可绑定，请检查账号归属和车辆状态")
+        val vin=vehicle.cloudString("vin") ?: throw CloudFailure("云端未返回车辆车架号")
+        val category=vehicle.optInt("vehicleCategory",2)
+        val type=vehicle.optString("typeCode")
+        if(category == 4) throw CloudFailure("此设备为拉杆箱，请在雅迪官方应用中完成绑定")
+        if(type == "X1") throw CloudFailure("此车型需要专用的首次验证，请在雅迪官方应用中完成绑定")
+        val name=vehicle.cloudString("modelName") ?: vehicle.cloudString("blueName") ?: "雅迪新车辆"
+        val data=JSONObject().put("vin",vin)
+            .put("verifyAdvertisement",category != 1 && !type.equals("Ebike",true))
+        return CloudBindingPlan(address,address,name,null,data)
+    }
+
+    override fun completeBinding(session: JSONObject, plan: CloudBindingPlan, credentials: VehicleCredentials?) {
+        val userId=bindingUserId(session)
+        val vin=plan.data.cloudString("vin") ?: throw CloudFailure("车辆信息已失效，请重新查询")
+        val result=request("userBike/bluetoothBindVehicle",JSONObject().put("userId",userId).put("vin",vin),session)
+        if((result as? Number)?.toDouble() != 1.0) throw CloudFailure("车辆绑定未完成，请检查车辆状态后重试")
+    }
+
+    private fun bindingUserId(session: JSONObject): Long = session.cloudString("userId")?.toLongOrNull()?.takeIf { it > 0 }
+        ?: throw CloudFailure("请重新登录雅迪账号，以取得首次绑定所需的账号标识",true)
+
     override fun sendCode(phone: String) {
         requireCloudPhone(phone)
         if(needsCaptcha && !captchaAccepted) {
@@ -34,14 +66,20 @@ internal class YadeaCloudClient(private val deviceId: String, private val http: 
         if(accepted) { captchaAccepted=true; activeCaptcha=null }
         return accepted
     }
-    override fun login(phone: String, code: String): JSONObject {
+    override fun login(phone: String, code: String): JSONObject = authenticate(phone,code,null)
+    override fun register(phone: String, code: String, password: String): JSONObject {
+        requireCloudPassword(password)
+        return authenticate(phone,code,password)
+    }
+    private fun authenticate(phone: String, code: String, password: String?): JSONObject {
         requireCloudPhone(phone); requireCloudCode(code)
         val data=request("user/loginBySms",JSONObject().put("mobile",phone).put("code",code).put("loginAppType",1)
-            .put("registrationId",JSONObject.NULL).put("vendorPushId","")) as? JSONObject
+            .put("password",password ?: JSONObject.NULL).put("registrationId","").put("oppoPushId","")) as? JSONObject
             ?: throw CloudFailure("登录响应不完整，请重试")
         val token=data.cloudString("token") ?: throw CloudFailure("登录响应缺少授权信息")
         return JSONObject().put("token",token).also { session ->
             listOf("userId","tokenExpire").forEach { name -> data.cloudString(name)?.let { session.put(name,it) } }
+            data.cloudString("id")?.let { session.put("userId",it) }
         }
     }
     override fun vehicles(session: JSONObject)=loadVehicles(session,false)

@@ -15,18 +15,20 @@ internal data class CloudVehicleView(val id: String, val address: String, val na
 internal data class CloudAccountView(val loggedIn: Boolean = false, val account: String = "", val busy: Boolean = false,
     val error: String? = null, val message: String? = null, val codeSentAt: Long = 0,
     val vehicles: List<CloudVehicleView> = emptyList(), val codeRetryAt: Long = 0,
-    val captcha: CloudCaptchaChallenge? = null)
+    val captcha: CloudCaptchaChallenge? = null, val binding: CloudBindingPlan? = null, val registrationCompleted: Boolean = false)
 
 internal class CloudAccountController(context: Context, private val clients: Map<VehicleBrand,VehicleCloudClient>,
-    private val saveCredentials: suspend (String,VehicleCredentials) -> Unit) {
+    private val saveCredentials: suspend (String,VehicleCredentials) -> Unit,
+    private val establishOwner: suspend (CloudBindingPlan) -> VehicleCredentials? = { throw CloudFailure("无法建立车辆配对") }) {
     private val store=CloudSessionStore(context)
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private val locks=VehicleBrand.entries.associateWith { Mutex() }
     private val sessions=mutableMapOf<VehicleBrand,JSONObject>()
     private val grants=mutableMapOf<VehicleBrand,List<CloudVehicleGrant>>()
     private sealed interface PendingAuth {
-        data class Sms(val phone: String) : PendingAuth
+        data class Sms(val phone: String, val registration: Boolean = false) : PendingAuth
         data class Login(val phone: String, val code: String) : PendingAuth
+        class Register(val phone: String, val code: String, val password: String) : PendingAuth
     }
     private val pending=mutableMapOf<VehicleBrand,PendingAuth>()
     val state=MutableStateFlow(VehicleBrand.entries.associateWith { CloudAccountView(busy=it in clients) })
@@ -62,11 +64,11 @@ internal class CloudAccountController(context: Context, private val clients: Map
                     synchronized(grants) { grants.remove(brand) }
                     synchronized(pending) { pending.remove(brand) }
                     runCatching { store.remove(brand) }
-                    change(brand) { it.copy(loggedIn=false,account="",vehicles=emptyList(),captcha=null) }
+                    change(brand) { it.copy(loggedIn=false,account="",vehicles=emptyList(),captcha=null,binding=null) }
                 }
                 change(brand) { it.copy(codeRetryAt=(error as? CloudFailure)?.retryAfterSeconds?.let { seconds -> System.currentTimeMillis()+seconds.coerceIn(1,3600)*1000L } ?: it.codeRetryAt,error=when(error) {
                     is CloudFailure -> error.message
-                    is IllegalArgumentException -> "请求参数无效，请检查手机号码和验证码"
+                    is IllegalArgumentException -> "请求参数无效，请检查输入内容"
                     else -> "无法完成账号同步，请稍后重试"
                 }) }
             } finally {
@@ -77,17 +79,19 @@ internal class CloudAccountController(context: Context, private val clients: Map
             }
         }
     }
-    fun sendCode(brand: VehicleBrand, phone: String) = operation(brand) {
+    fun sendCode(brand: VehicleBrand, phone: String) = requestCode(brand,phone,false)
+    fun sendRegistrationCode(brand: VehicleBrand, phone: String) = requestCode(brand,phone,true)
+    private fun requestCode(brand: VehicleBrand, phone: String, registration: Boolean) = operation(brand) {
         requireCloudPhone(phone)
-        synchronized(pending) { pending[brand]=PendingAuth.Sms(phone) }
+        synchronized(pending) { pending[brand]=PendingAuth.Sms(phone,registration) }
         change(brand) { it.copy(captcha=null) }
-        sendSms(brand,phone)
+        sendSms(brand,phone,registration)
     }
-    private fun sendSms(brand: VehicleBrand, phone: String) {
+    private fun sendSms(brand: VehicleBrand, phone: String, registration: Boolean = false) {
         val current=state.value.getValue(brand)
         val retryAt=if(current.codeRetryAt > 0) current.codeRetryAt else current.codeSentAt+60_000
         if(System.currentTimeMillis() < retryAt) throw CloudFailure("请稍后再获取验证码")
-        clients.getValue(brand).sendCode(phone)
+        if(registration) clients.getValue(brand).sendRegistrationCode(phone) else clients.getValue(brand).sendCode(phone)
         val now=System.currentTimeMillis()
         change(brand) { it.copy(codeSentAt=now,codeRetryAt=now+clients.getValue(brand).smsRetrySeconds.coerceIn(1,3600)*1000L,message="验证码已发送") }
         synchronized(pending) { pending.remove(brand) }
@@ -99,7 +103,22 @@ internal class CloudAccountController(context: Context, private val clients: Map
         signIn(brand,phone,code)
     }
     private suspend fun signIn(brand: VehicleBrand, phone: String, code: String) {
-        val session=clients.getValue(brand).login(phone,code).put("phone",phone)
+        acceptSession(brand,phone,clients.getValue(brand).login(phone,code))
+    }
+    fun register(brand: VehicleBrand, phone: String, code: String, password: String) = operation(brand) {
+        requireCloudPhone(phone); requireCloudCode(code); requireCloudPassword(password)
+        synchronized(pending) { pending[brand]=PendingAuth.Register(phone,code,password) }
+        change(brand) { it.copy(captcha=null,registrationCompleted=false) }
+        signUp(brand,phone,code,password)
+    }
+    private suspend fun signUp(brand: VehicleBrand, phone: String, code: String, password: String) {
+        val session=clients.getValue(brand).register(phone,code,password)
+        synchronized(pending) { pending.remove(brand) }
+        if(session != null) acceptSession(brand,phone,session)
+        else change(brand) { it.copy(registrationCompleted=true,message="注册成功，请获取登录验证码后登录") }
+    }
+    private suspend fun acceptSession(brand: VehicleBrand, phone: String, value: JSONObject) {
+        val session=value.put("phone",phone)
         store.save(brand,session)
         synchronized(sessions) { sessions[brand]=session }
         change(brand) { it.copy(loggedIn=true,account=maskedPhone(phone),vehicles=emptyList()) }
@@ -121,8 +140,9 @@ internal class CloudAccountController(context: Context, private val clients: Map
         if(!accepted) throw CloudFailure("验证未通过，请重试")
         change(brand) { it.copy(captcha=null) }
         when(action) {
-            is PendingAuth.Sms -> sendSms(brand,action.phone)
+            is PendingAuth.Sms -> sendSms(brand,action.phone,action.registration)
             is PendingAuth.Login -> signIn(brand,action.phone,action.code)
+            is PendingAuth.Register -> signUp(brand,action.phone,action.code,action.password)
         }
     }
     fun cancelCaptcha(brand: VehicleBrand) {
@@ -132,6 +152,38 @@ internal class CloudAccountController(context: Context, private val clients: Map
     }
     fun refresh(brand: VehicleBrand) = operation(brand) {
         val session=synchronized(sessions) { sessions[brand] } ?: throw CloudFailure("请先登录账号",true)
+        synchronize(brand,session,true)
+    }
+    fun prepareBinding(brand: VehicleBrand, code: String) = operation(brand) {
+        val value=code.trim()
+        if(value.isEmpty() || value.length > 2048 || value.any { it == '\r' || it == '\n' })
+            throw CloudFailure(if(brand == VehicleBrand.YADEA) "请输入有效的车辆蓝牙地址" else "请输入有效的车辆激活码")
+        val session=synchronized(sessions) { sessions[brand] } ?: throw CloudFailure("请先登录账号",true)
+        val plan=clients.getValue(brand).prepareBinding(session,value)
+        change(brand) { it.copy(binding=plan,message="请确认车辆信息后绑定") }
+    }
+    fun cancelBinding(brand: VehicleBrand) {
+        if(state.value.getValue(brand).busy) return
+        change(brand) { it.copy(binding=null,message=null) }
+    }
+    fun chooseBindingProtocol(brand: VehicleBrand, protocol: VehicleProtocol) {
+        if(state.value.getValue(brand).busy || protocol !in listOf(VehicleProtocol.STANDARD,VehicleProtocol.STANDARD_2_1)) return
+        change(brand) { current ->
+            val plan=current.binding ?: return@change current
+            val k0=plan.credentials?.k0 ?: return@change current
+            current.copy(binding=CloudBindingPlan(plan.code,plan.address,plan.name,VehicleCredentials(protocol,k0=k0),plan.data))
+        }
+    }
+    fun bind(brand: VehicleBrand) = operation(brand) {
+        val session=synchronized(sessions) { sessions[brand] } ?: throw CloudFailure("请先登录账号",true)
+        val plan=state.value.getValue(brand).binding ?: throw CloudFailure("请先查询车辆信息")
+        val credentials=if(plan.requiresNearby) {
+            change(brand) { it.copy(message="正在与车辆配对，请按车型要求完成现场验证") }
+            establishOwner(plan)
+        } else null
+        try { clients.getValue(brand).completeBinding(session,plan,credentials) }
+        finally { store.save(brand,session) }
+        change(brand) { it.copy(binding=null,message="车辆已绑定到当前账号，正在同步钥匙") }
         synchronize(brand,session,true)
     }
     fun logout(brand: VehicleBrand) = operation(brand) {
